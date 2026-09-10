@@ -389,11 +389,25 @@ impl NodeState {
         // the try_into must succeed, because we persisted hashes of the right length
         let invoices = invoices_v
             .into_iter()
-            .map(|(k, v)| (PaymentHash(k.try_into().expect("payment hash decode")), v.into()))
+            .map(|(k, v)| {
+                (
+                    PaymentHash(k.try_into().expect(
+                        "invoice keys should have been persisted from 32 byte PaymentHash",
+                    )),
+                    v.into(),
+                )
+            })
             .collect();
         let issued_invoices = issued_invoices_v
             .into_iter()
-            .map(|(k, v)| (PaymentHash(k.try_into().expect("payment hash decode")), v.into()))
+            .map(|(k, v)| {
+                (
+                    PaymentHash(k.try_into().expect(
+                        "issued_invoices keys should have been persisted from 32 byte PaymentHash",
+                    )),
+                    v.into(),
+                )
+            })
             .collect();
         let payments = preimages
             .into_iter()
@@ -602,7 +616,7 @@ impl NodeState {
             );
             self.excess_amount
                 .checked_add(balance_delta.1)
-                .expect("overflow")
+                .expect("NodeState.excess_amount + new claimable balance should fit in u64")
                 .checked_sub(balance_delta.0)
                 .ok_or_else(|| {
                     // policy-routing-deltas-only-htlc
@@ -674,12 +688,12 @@ impl NodeState {
             let excess_amount = self
                 .excess_amount
                 .checked_add(balance_delta.1)
-                .expect("overflow")
+                .expect("NodeState::validate_payments ensured that NodeState.excess_amount + new claimable balance should fit in u64")
                 .checked_sub(balance_delta.0)
-                .expect("validation didn't catch underflow");
+                .expect("NodeState::validate_payments ensured that NodeState.excess_amount + new claimable balance covers current claimable balance");
             for hash in fulfilled_issued_invoices.iter() {
                 debug!("mark issued invoice {} as fulfilled", hash.0.to_hex());
-                let payment = self.payments.get_mut(&*hash).expect("already checked");
+                let payment = self.payments.get_mut(&*hash).expect("apply_payments Preflight should have inserted every PaymentHash in fulfilled_issued_invoices in  NodeState.payments");
                 // Mark as fulfilled by setting a dummy preimage.
                 // This has the side-effect of the payment amount not being added
                 // to the excess_amount, because we set the preimage after the balance
@@ -698,7 +712,7 @@ impl NodeState {
             let hash = **hash_r;
             let incoming_sat = incoming_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
             let outgoing_sat = outgoing_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
-            let payment = self.payments.get_mut(&hash).expect("created above");
+            let payment = self.payments.get_mut(&hash).expect("apply_payments preflight should have inserted every PaymentHash from incoming_payment_summary/outgoing_payment_summary in NodeState.payments");
 
             let (incoming_cltv, outgoing_cltv) = if let Some(info) = commit_info {
                 // For counterparty commitment: offered=incoming (counterparty offers to us),
@@ -791,10 +805,11 @@ impl NodeState {
                     );
                     if validator.enforce_balance() {
                         self.excess_amount =
-                            self.excess_amount.checked_add(incoming).expect("overflow");
+                            self.excess_amount.checked_add(incoming).expect("NodeState.excess_amount + RoutedPayment incoming total should fit in u64");
                         // TODO(519) convert to checked error
-                        self.excess_amount =
-                            self.excess_amount.checked_sub(outgoing).expect("underflow");
+                        self.excess_amount = self.excess_amount.checked_sub(outgoing).expect(
+                            "NodeState.excess_amount should cover RoutedPayment outgoing total",
+                        );
                     }
                 }
                 payment.preimage = Some(preimage);
@@ -1335,7 +1350,7 @@ impl Node {
         let (mut tracker, listener_entries) = services
             .persister
             .get_tracker(node_id.clone(), services.validator_factory.clone())
-            .expect("tracker not found for node");
+            .expect("Persist::new_tracker/update_tracker should have stored a ChainTracker retrievable by Persist::get_tracker for every NodeId returned by Persist::get_nodes");
         tracker.trusted_oracle_pubkeys = services.trusted_oracle_pubkeys.clone();
 
         tracker.set_allow_deep_reorgs(node_config.allow_deep_reorgs);
@@ -1348,8 +1363,9 @@ impl Node {
 
         let mut listeners = OrderedMap::from_iter(listener_entries.into_iter().map(|e| (e.0, e.1)));
 
-        for (channel_id0, channel_entry) in
-            persister.get_node_channels(&node_id).expect("channels not found for node")
+        for (channel_id0, channel_entry) in persister
+            .get_node_channels(&node_id)
+            .expect("Persist::new_channel/update_channel should have stored ChannelEntry values retrievable by Persist::get_node_channels")
         {
             let mut channels = node.channels.lock().unwrap();
             let channel_id = channel_entry.id;
@@ -1773,7 +1789,7 @@ impl Node {
             .new_channel(&self.get_id(), &stub)
             // Persist.new_channel should only fail if the channel was previously persisted.
             // So if it did fail, we have an internal error.
-            .expect("channel was in storage but not in memory");
+            .expect("Node restoration should have loaded every persisted ChannelId into Node.channels before Persist::new_channel was called");
         Ok((channel_id.clone(), Some(ChannelSlot::Stub(stub))))
     }
 
@@ -1790,21 +1806,23 @@ impl Node {
         services: NodeServices,
     ) -> Result<Arc<Node>, Status> {
         let network = Network::from_str(node_entry.network.as_str())
-            .expect("bad node network in persistence");
+            .expect("NodeEntry.network should have been persisted from a valid Network");
         let allow_deep_reorgs = if network == Network::Testnet { true } else { false };
         let key_derivation_style = KeyDerivationStyle::try_from(node_entry.key_derivation_style)
-            .expect("bad key derivation in peristence");
+            .expect(
+            "NodeEntry.key_derivation_style should have been persisted from valid KeyDerivationStyle",
+        );
         let config =
             NodeConfig { network, key_derivation_style, use_checkpoints: true, allow_deep_reorgs };
 
         let persister = services.persister.clone();
         let allowlist: Vec<Allowable> = persister
             .get_node_allowlist(node_id)
-            .expect("missing node allowlist in persistence")
+            .expect("Persist::update_node_allowlist should have stored an allowlist retrievable by Persist::get_node_allowlist for every NodeId returned by Persist::get_nodes")
             .iter()
             .map(|e| Allowable::from_str(e, network))
             .collect::<Result<_, _>>()
-            .expect("persisted allowable could not be parsed");
+            .expect("Node::update_allowlist should have persisted each Allowable for NodeEntry.network");
 
         let mut state = node_entry.state;
 
@@ -1887,11 +1905,11 @@ impl Node {
         let persister = services.persister.clone();
         let mut seeds = OrderedSet::from_iter(seed_persister.list().into_iter());
         for (node_id, node_entry) in
-            persister.get_nodes().expect("could not get nodes from persistence")
+            persister.get_nodes().expect("Persist::new_node should have stored NodeEntry and NodeState values retrievable by Persist::get_nodes")
         {
-            let seed = seed_persister
-                .get(&node_id.serialize().to_hex())
-                .expect(format!("no seed for node {:?}", node_id).as_str());
+            let seed = seed_persister.get(&node_id.serialize().to_hex()).expect(
+                format!("SeedPersist::put should have stored a seed retrievable by SeedPersist::get for NodeId {:?} returned by Persist::get_node", node_id).as_str(),
+            );
             let node = Node::restore_node(&node_id, node_entry, &seed, services.clone())?;
             nodes.insert(node_id, node);
             seeds.remove(&node_id.serialize().to_hex());
@@ -2815,7 +2833,7 @@ impl Node {
         }
         state.invoices.insert(hash, payment_state);
         state.payments.entry(hash).or_insert_with(RoutedPayment::new);
-        self.persister.update_node(&self.get_id(), &*state).expect("node persistence failure");
+        self.persister.update_node(&self.get_id(), &*state).expect("NodeState with PaymentState for PaymentType::Invoice should have been persisted before Node::add_invoice returned");
 
         Ok(true)
     }
@@ -2872,7 +2890,7 @@ impl Node {
         }
         state.invoices.insert(payment_hash, payment_state);
         state.payments.entry(payment_hash).or_insert_with(RoutedPayment::new);
-        self.persister.update_node(&self.get_id(), &*state).expect("node persistence failure");
+        self.persister.update_node(&self.get_id(), &*state).expect("NodeState with PaymentState for PaymentType::Keysend should have been persisted before Node::add_keysend returned");
 
         Ok(true)
     }
