@@ -7,7 +7,6 @@ use core::time::Duration;
 use scopeguard::defer;
 
 use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
-use bitcoin::consensus::{Decodable, Encodable};
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::sha256d::Hash as Sha256dHash;
 use bitcoin::hashes::{Hash, HashEngine};
