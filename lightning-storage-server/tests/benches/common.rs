@@ -1,5 +1,5 @@
 use bitcoin_hashes::sha256::Hash as Sha256;
-use bitcoin_hashes::{Hash, HashEngine};
+use bitcoin_hashes::HashEngine;
 use lightning_storage_server::Value;
 use lssd::database::Database;
 
