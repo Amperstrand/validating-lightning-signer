@@ -104,11 +104,29 @@
       "enabled": false
     },
     {
-      "description": "Dev/test-only dependency updates are lower priority and can batch",
+      "description": "Schedule dev/build updates monthly; keep unrelated packages in separate MRs",
       "matchManagers": ["cargo"],
       "matchDepTypes": ["dev-dependencies", "build-dependencies"],
-      "groupName": "dev/build dependencies",
       "schedule": ["before 6am on the first day of the month"]
+    },
+    {
+      "description": "Keep protobuf code generation and runtime updates together",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^tonic($|-)/", "/^prost($|-)/"],
+      "groupName": "tonic / prost stack",
+      "allowedVersions": "<0.14"
+    },
+    {
+      "description": "Keep tonic-build on 0.12 until the tonic/prost build migration",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tonic-build"],
+      "allowedVersions": "<0.13"
+    },
+    {
+      "description": "wasm-bindgen, its test harness, and JS/Web bindings have exact cross-version dependencies and must update together",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^wasm-bindgen($|-)/", "js-sys", "web-sys"],
+      "groupName": "wasm-bindgen ecosystem"
     }
   ],
 
