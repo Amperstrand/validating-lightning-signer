@@ -1,4 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use std::hint::black_box;
+
+use criterion::{criterion_group, criterion_main, Criterion};
 use lightning_signer::bitcoin::{
     hashes::{sha256, Hash},
     secp256k1::{rand::thread_rng, Message, PublicKey, Secp256k1, SecretKey},
@@ -6,14 +8,14 @@ use lightning_signer::bitcoin::{
 
 fn sign_bench(c: &mut Criterion) {
     let secp = Secp256k1::new();
-    let msg = Message::from_slice(&[0x33; 32]).unwrap();
+    let msg = Message::from_digest_slice(&[0x33; 32]).unwrap();
     let secret = SecretKey::new(&mut thread_rng());
     c.bench_function("sign bench", |b| b.iter(|| black_box(secp.sign_ecdsa(&msg, &secret))));
 }
 
 fn verify_bench(c: &mut Criterion) {
     let secp = Secp256k1::new();
-    let msg = Message::from_slice(&[0x33; 32]).unwrap();
+    let msg = Message::from_digest_slice(&[0x33; 32]).unwrap();
     let secret = SecretKey::new(&mut thread_rng());
     let pubkey = PublicKey::from_secret_key(&secp, &secret);
     let sig = secp.sign_ecdsa(&msg, &secret);
@@ -23,7 +25,7 @@ fn verify_bench(c: &mut Criterion) {
 }
 
 fn hash_bench(c: &mut Criterion) {
-    let msg = Message::from_slice(&[0x33; 32]).unwrap();
+    let msg = Message::from_digest_slice(&[0x33; 32]).unwrap();
     c.bench_function("hash bench", |b| b.iter(|| black_box(sha256::Hash::hash(&msg[..]))));
 }
 

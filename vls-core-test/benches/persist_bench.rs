@@ -1,24 +1,26 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use lightning_signer::{
-    bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey},
+    bitcoin::{
+        bip32::DerivationPath,
+        secp256k1::{PublicKey, Secp256k1, SecretKey},
+    },
     channel::{ChannelId, ChannelSlot},
-    lightning::{ln::PaymentHash, sign::InMemorySigner, util::ser::Writeable},
+    lightning::types::payment::PaymentHash,
     node::{Node, NodeServices},
     persist::{MemorySeedPersister, Persist},
     policy::simple_validator::SimpleValidatorFactory,
+    signer::vls_channel_signer::VlsChannelSigner,
     tx::tx::HTLCInfo2,
     util::{
         clock::StandardClock,
-        ser_util::VecWriter,
         test_utils::{
             create_test_channel_setup, hex_decode, key::make_test_pubkey,
             make_genesis_starting_time_factory, make_node_and_channel, TEST_CHANNEL_ID,
             TEST_NODE_CONFIG,
         },
     },
-    Arc,
 };
 use tempfile::{tempdir_in, TempDir};
 use vls_persist::kvv::redb::RedbKVVStore;
@@ -34,11 +36,9 @@ fn make_temp_persister<'a>() -> (KVVPersister<RedbKVVStore, JsonFormat>, TempDir
     (persister, dir, path_str.to_string())
 }
 
-fn check_signer_roundtrip(existing_signer: &InMemorySigner, signer: &InMemorySigner) {
-    let mut existing_w = VecWriter(Vec::new());
-    existing_signer.write(&mut existing_w).unwrap();
-    let mut w = VecWriter(Vec::new());
-    signer.write(&mut w).unwrap();
+fn check_signer_roundtrip(existing_signer: &VlsChannelSigner, signer: &VlsChannelSigner) {
+    let secp_ctx = Secp256k1::new();
+    assert_eq!(existing_signer.pubkeys(&secp_ctx), signer.pubkeys(&secp_ctx));
 }
 
 fn persister_bench(c: &mut Criterion) {
@@ -57,6 +57,7 @@ fn persister_bench(c: &mut Criterion) {
     let (persister, _temp_dir, _path) = make_temp_persister();
     let persister: Arc<dyn Persist> = Arc::new(persister);
     persister.new_node(&node_id, &TEST_NODE_CONFIG, &*node.get_state()).unwrap();
+    persister.update_node_allowlist(&node_id, vec![]).unwrap();
     persister.new_tracker(&node_id, &node.get_tracker()).unwrap();
     persister.new_channel(&node_id, &stub).unwrap();
 
@@ -88,7 +89,12 @@ fn persister_bench(c: &mut Criterion) {
     let channel_id1 = ChannelId::new(&hex_decode(TEST_CHANNEL_ID[1]).unwrap());
 
     let mut channel = node
-        .setup_channel(channel_id0.clone(), Some(channel_id1.clone()), setup.clone(), &vec![])
+        .setup_channel(
+            channel_id0.clone(),
+            Some(channel_id1.clone()),
+            setup.clone(),
+            &DerivationPath::master(),
+        )
         .unwrap();
 
     channel
