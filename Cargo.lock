@@ -3660,7 +3660,6 @@ dependencies = [
  "lightning-invoice",
  "log",
  "paste",
- "rand 0.8.6",
  "scopeguard",
  "serde",
  "serde_bolt",
