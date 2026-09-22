@@ -84,10 +84,10 @@ impl MyKeysManager {
         let (_, node_secret) = key_derive.node_keys(seed, &secp_ctx);
         let channel_master_key = master_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(3).unwrap()])
-            .expect("Your RNG is busted");
+            .expect("channel master key derivation at m/3' should succeed");
         let channel_id_master_key = master_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(5).unwrap()])
-            .expect("Your RNG is busted");
+            .expect("channel id master key derivation at m/5' should succeed");
 
         let (starting_time_secs, starting_time_nanos) = starting_time_factory.starting_time();
         let mut unique_start = Sha256::engine();
@@ -101,14 +101,14 @@ impl MyKeysManager {
 
         let ldk_shutdown_key = account_extended_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_normal_idx(2).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("LDK shutdown key derivation from account extended key /2 should succeed")
             .to_priv()
             .inner;
         let ldk_shutdown_pubkey = PublicKey::from_secret_key(&secp_ctx, &ldk_shutdown_key);
 
         let destination_key = account_extended_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_normal_idx(1).unwrap()])
-            .expect("Your RNG is busted");
+            .expect("destination key derivation from account extended key /1 should succeed");
 
         let destination_script = {
             let pubkey_hash160 = Hash160::hash(
@@ -122,10 +122,10 @@ impl MyKeysManager {
 
         let rand_bytes_master_key = master_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(4).unwrap()])
-            .expect("Your RNG is busted");
+            .expect("random bytes master key derivation at m/4' should succeed");
         let inbound_payment_key: SecretKey = master_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(5).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("inbound payment key derivation at m/5' should succeed")
             .private_key;
         let mut inbound_pmt_key_bytes = [0; 32];
         inbound_pmt_key_bytes.copy_from_slice(&inbound_payment_key[..]);
@@ -137,12 +137,12 @@ impl MyKeysManager {
 
         let bolt12_secret = master_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(9735).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("BOLT12 secret derivation at m/9735' should succeed")
             .private_key;
 
         let persistence_secret = master_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(9736).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("persistence secret derivation at m/9736' should succeed")
             .private_key;
 
         let mut res = MyKeysManager {
@@ -223,8 +223,9 @@ impl MyKeysManager {
                 let mut sha = Sha256::engine();
                 sha.input(&pubkey_ser);
                 sha.input(tweak_message);
-                let tweak = Scalar::from_be_bytes(*Sha256::from_engine(sha).as_ref())
-                    .expect("your RNG is busted");
+                let tweak = Scalar::from_be_bytes(*Sha256::from_engine(sha).as_ref()).expect(
+                    "SHA256 output should be below the curve order with overwhelming probability",
+                );
                 let tweaked_secret = self.bolt12_secret.add_tweak(&tweak).map_err(|_| ())?;
                 Ok(Keypair::from_secret_key(&self.secp_ctx, &tweaked_secret))
             }
@@ -233,8 +234,9 @@ impl MyKeysManager {
                 let mut sha = Sha256::engine();
                 sha.input(base_secret.as_ref());
                 sha.input(tweak_message);
-                let tweak = Scalar::from_be_bytes(*Sha256::from_engine(sha).as_ref())
-                    .expect("valid tweak value");
+                let tweak = Scalar::from_be_bytes(*Sha256::from_engine(sha).as_ref()).expect(
+                    "SHA256 output should be below the curve order with overwhelming probability",
+                );
                 let tweaked_secret = self.node_secret.add_tweak(&tweak).map_err(|_| ())?;
                 Ok(Keypair::from_secret_key(&self.secp_ctx, &tweaked_secret))
             }
@@ -375,7 +377,7 @@ impl MyKeysManager {
     pub(crate) fn get_inbound_payment_key_bytes(&self) -> [u8; 32] {
         self.master_key
             .derive_priv(&self.secp_ctx, &[ChildNumber::from_hardened_idx(5).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("inbound payment key derivation at m/5' should succeed")
             .private_key
             .secret_bytes()
     }
@@ -388,9 +390,11 @@ impl MyKeysManager {
             .channel_id_master_key
             .derive_priv(
                 &self.secp_ctx,
-                &[ChildNumber::from_hardened_idx(child_ix as u32).expect("key space exhausted")],
+                &[ChildNumber::from_hardened_idx(child_ix as u32).expect(
+                    "channel id child index should be within valid hardened BIP32 range (0..2^31)",
+                )],
             )
-            .expect("Your RNG is busted");
+            .expect("channel id child key derivation should succeed");
         sha.input(child_privkey.private_key.as_ref());
 
         let random_bytes = Sha256::from_engine(sha).to_byte_array();
@@ -488,10 +492,11 @@ impl MyKeysManager {
                     let secret_key = account_extended_key
                         .derive_priv(
                             &secp_ctx,
-                            &[ChildNumber::from_normal_idx(derivation_idx)
-                                .expect("key space exhausted")],
+                            &[ChildNumber::from_normal_idx(derivation_idx).expect(
+                                "derivation index 1 or 2 should be within valid normal BIP32 range",
+                            )],
                         )
-                        .expect("Your RNG is busted");
+                        .expect("account static output key derivation should succeed");
                     let pubkey =
                         bitcoin::PublicKey::new(Xpub::from_priv(&secp_ctx, &secret_key).public_key);
                     if derivation_idx == 2 {
@@ -538,9 +543,11 @@ impl EntropySource for MyKeysManager {
             .rand_bytes_master_key
             .derive_priv(
                 &self.secp_ctx,
-                &[ChildNumber::from_hardened_idx(child_ix as u32).expect("key space exhausted")],
+                &[ChildNumber::from_hardened_idx(child_ix as u32).expect(
+                    "entropy child index should be within valid hardened BIP32 range (0..2^31)",
+                )],
             )
-            .expect("Your RNG is busted");
+            .expect("entropy child key derivation should succeed");
         sha.input(child_privkey.private_key.as_ref());
 
         sha.input(b"Unique Secure Random Bytes Salt");
@@ -633,7 +640,7 @@ impl NodeSigner for MyKeysManager {
         let key = self
             .master_key
             .derive_priv(&self.secp_ctx, &[ChildNumber::from_hardened_idx(6).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("peer storage key derivation at m/6' should succeed")
             .private_key;
         PeerStorageKey { inner: key.secret_bytes() }
     }
@@ -643,7 +650,7 @@ impl NodeSigner for MyKeysManager {
         let key = self
             .master_key
             .derive_priv(&self.secp_ctx, &[ChildNumber::from_hardened_idx(7).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("receive auth key derivation at m/7' should succeed")
             .private_key;
         ReceiveAuthKey(key.secret_bytes())
     }
