@@ -301,7 +301,7 @@ impl EcdsaChannelSigner for SignerClient {
             htlc_amount_msat: htlc_descriptor.htlc.amount_msat,
         };
         let result: SignTxReply = self.call(message).map_err(|_| ())?;
-        Ok(Signature::from_compact(&result.signature.signature.0).unwrap())
+        Signature::from_compact(&result.signature.signature.0).map_err(|_| ())
     }
 
     #[allow(unused)]
@@ -334,7 +334,7 @@ impl EcdsaChannelSigner for SignerClient {
             local_wallet_path_hint: dest_wallet_path(),
         };
         let result: SignTxReply = self.call(message).map_err(|_| ())?;
-        Ok(Signature::from_compact(&result.signature.signature.0).unwrap())
+        Signature::from_compact(&result.signature.signature.0).map_err(|_| ())
     }
 
     fn sign_holder_keyed_anchor_input(
@@ -359,7 +359,7 @@ impl EcdsaChannelSigner for SignerClient {
         announcement.extend(msg.encode());
         let message = SignChannelAnnouncement { announcement: announcement.into() };
         let result: SignChannelAnnouncementReply = self.call(message).map_err(|_| ())?;
-        Ok(Signature::from_compact(&result.bitcoin_signature.0).unwrap())
+        Signature::from_compact(&result.bitcoin_signature.0).map_err(|_| ())
     }
 
     fn sign_splice_shared_input(
@@ -380,9 +380,8 @@ impl ChannelSigner for SignerClient {
         _secp_ctx: &Secp256k1<All>,
     ) -> Result<PublicKey, ()> {
         let message = GetPerCommitmentPoint2 { commitment_number: INITIAL_COMMITMENT_NUMBER - idx };
-        let result: GetPerCommitmentPoint2Reply =
-            self.call(message).expect("get_per_commitment_point");
-        Ok(PublicKey::from_slice(&result.point.0).expect("public key"))
+        let result: GetPerCommitmentPoint2Reply = self.call(message).map_err(|_| ())?;
+        PublicKey::from_slice(&result.point.0).map_err(|_| ())
     }
 
     fn validate_counterparty_revocation(&self, idx: u64, secret: &SecretKey) -> Result<(), ()> {
@@ -398,9 +397,8 @@ impl ChannelSigner for SignerClient {
         // Getting the point at idx + 2 releases the secret at idx
         let message =
             GetPerCommitmentPoint { commitment_number: INITIAL_COMMITMENT_NUMBER - idx + 2 };
-        let result: GetPerCommitmentPointReply =
-            self.call(message).expect("get_per_commitment_point");
-        let secret = result.secret.expect("secret not released");
+        let result: GetPerCommitmentPointReply = self.call(message).map_err(|_| ())?;
+        let secret = result.secret.ok_or(())?;
         Ok(secret.0)
     }
 
@@ -631,10 +629,12 @@ impl KeysManagerClient {
         &self,
         tx: &Transaction,
         descriptors: &[&SpendableOutputDescriptor],
-    ) -> Vec<Vec<Vec<u8>>> {
-        assert_eq!(tx.input.len(), descriptors.len());
+    ) -> Result<Vec<Vec<Vec<u8>>>, ()> {
+        if tx.input.len() != descriptors.len() {
+            return Err(());
+        }
 
-        let mut psbt = Psbt::from_unsigned_tx(tx.clone()).expect("create PSBT");
+        let mut psbt = Psbt::from_unsigned_tx(tx.clone()).map_err(|_| ())?;
         for i in 0..psbt.inputs.len() {
             psbt.inputs[i].witness_utxo = Self::descriptor_to_txout(descriptors[i]);
         }
@@ -643,9 +643,15 @@ impl KeysManagerClient {
         let utxos = Array(descriptors.into_iter().map(|d| Self::descriptor_to_utxo(*d)).collect());
 
         let message = SignWithdrawal { utxos, psbt: streamed_psbt };
-        let result: SignWithdrawalReply = self.call(message).expect("sign failed");
+        let result: SignWithdrawalReply = self.call(message).map_err(|_| ())?;
         let psbt = result.psbt.0.inner;
-        psbt.inputs.into_iter().map(|i| i.final_script_witness.unwrap().to_vec()).collect()
+        if psbt.unsigned_tx != *tx {
+            return Err(());
+        }
+        psbt.inputs
+            .into_iter()
+            .map(|i| i.final_script_witness.map(|w| w.to_vec()).ok_or(()))
+            .collect()
     }
 
     fn descriptor_to_txout(d: &SpendableOutputDescriptor) -> Option<TxOut> {
@@ -757,7 +763,7 @@ impl NodeSigner for KeysManagerClient {
             unimplemented!("tweak is not supported");
         }
         let message = Ecdh { point: PubKey(other_key.serialize()) };
-        let result: EcdhReply = self.call(message).expect("ecdh");
+        let result: EcdhReply = self.call(message).map_err(|_| ())?;
         Ok(SharedSecret::from_bytes(result.secret.0))
     }
 
@@ -779,8 +785,11 @@ impl NodeSigner for KeysManagerClient {
             u5bytes: Octets(invoice_data.iter().map(|u| u.to_u8()).collect()),
             hrp: hrp_bytes.into(),
         };
-        let result: SignInvoiceReply = self.call(message).expect("sign_invoice");
-        let rid = RecoveryId::from_i32(result.signature.0[64] as i32).expect("recovery ID");
+        let result: SignInvoiceReply = self.call(message).map_err(|_| ())?;
+        if result.signature.0.len() < 65 {
+            return Err(());
+        }
+        let rid = RecoveryId::from_i32(result.signature.0[64] as i32).map_err(|_| ())?;
         let sig = &result.signature.0[0..64];
         RecoverableSignature::from_compact(sig, rid).map_err(|_| ())
     }
@@ -793,15 +802,15 @@ impl NodeSigner for KeysManagerClient {
         invoice.write(&mut bytes).map_err(|_| ())?;
 
         let message = SignBolt12Invoice { invoice_bytes: Octets(bytes) };
-        let result: SignBolt12InvoiceReply = self.call(message).expect("sign_bolt12_invoice");
+        let result: SignBolt12InvoiceReply = self.call(message).map_err(|_| ())?;
 
         bitcoin::secp256k1::schnorr::Signature::from_slice(&result.signature.0).map_err(|_| ())
     }
 
     fn sign_gossip_message(&self, msg: UnsignedGossipMessage) -> Result<Signature, ()> {
         let message = SignGossipMessage { message: Octets(msg.encode()) };
-        let result: SignGossipMessageReply = self.call(message).expect("sign_gossip_message");
-        Ok(Signature::from_compact(&result.signature.0).expect("signature"))
+        let result: SignGossipMessageReply = self.call(message).map_err(|_| ())?;
+        Signature::from_compact(&result.signature.0).map_err(|_| ())
     }
 }
 
@@ -859,9 +868,9 @@ impl OutputSpender for KeysManagerClient {
             change_destination_script,
             feerate_sat_per_1000_weight,
         )
-        .unwrap();
+        .map_err(|_| ())?;
         tx.lock_time = locktime.unwrap_or(LockTime::ZERO);
-        let witnesses = self.sign_onchain_tx(&tx, descriptors);
+        let witnesses = self.sign_onchain_tx(&tx, descriptors)?;
         for (idx, w) in witnesses.into_iter().enumerate() {
             tx.input[idx].witness = Witness::from_slice(&w);
         }
@@ -965,5 +974,202 @@ mod tests {
             }
             _ => panic!("expected SignBolt12InvoiceReply"),
         }
+    }
+
+    #[test]
+    fn test_node_signer_transport_failure_returns_err() {
+        use lightning_signer::lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+        use std::time::Duration;
+
+        let mut mock_transport = MockTestTransport::new();
+        mock_transport.expect_node_call().times(3).returning(|_| Err(Error::Transport));
+
+        let kmc = make_test_keys_manager_client(Arc::new(mock_transport));
+        let dummy_pk = PublicKey::from_slice(&[2u8; 33]).unwrap();
+
+        assert!(kmc.ecdh(Recipient::Node, &dummy_pk, None).is_err());
+        assert!(kmc.sign_message(b"hello world").is_err());
+
+        let invoice = InvoiceBuilder::new(Currency::Bitcoin)
+            .duration_since_epoch(Duration::from_secs(123456789))
+            .payment_hash(bitcoin::hashes::sha256::Hash::from_byte_array([0; 32]))
+            .payment_secret(PaymentSecret([0; 32]))
+            .description("test".to_string())
+            .min_final_cltv_expiry_delta(144)
+            .build_raw()
+            .unwrap();
+        assert!(kmc.sign_invoice(&invoice, Recipient::Node).is_err());
+    }
+
+    #[test]
+    fn test_sign_invoice_invalid_signature_returns_err() {
+        use lightning_signer::lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+        use std::time::Duration;
+        use vls_protocol::model::RecoverableSignature as ProtocolRecoverableSignature;
+
+        // Invalid recovery ID (255)
+        {
+            let mut mock_transport = MockTestTransport::new();
+            mock_transport.expect_node_call().times(1).returning(|_| {
+                Ok(msgs::SignInvoiceReply { signature: ProtocolRecoverableSignature([0xFFu8; 65]) }
+                    .as_vec())
+            });
+
+            let kmc = make_test_keys_manager_client(Arc::new(mock_transport));
+            let invoice = InvoiceBuilder::new(Currency::Bitcoin)
+                .duration_since_epoch(Duration::from_secs(123456789))
+                .payment_hash(bitcoin::hashes::sha256::Hash::from_byte_array([0; 32]))
+                .payment_secret(PaymentSecret([0; 32]))
+                .description("test".to_string())
+                .min_final_cltv_expiry_delta(144)
+                .build_raw()
+                .unwrap();
+
+            assert!(kmc.sign_invoice(&invoice, Recipient::Node).is_err());
+        }
+
+        // Valid recovery ID (0) with invalid compact signature bytes (exercises from_compact Err)
+        {
+            let mut mock_transport = MockTestTransport::new();
+            mock_transport.expect_node_call().times(1).returning(|_| {
+                let mut sig_bytes = [0xFFu8; 65];
+                sig_bytes[64] = 0;
+                Ok(msgs::SignInvoiceReply { signature: ProtocolRecoverableSignature(sig_bytes) }
+                    .as_vec())
+            });
+
+            let kmc = make_test_keys_manager_client(Arc::new(mock_transport));
+            let invoice = InvoiceBuilder::new(Currency::Bitcoin)
+                .duration_since_epoch(Duration::from_secs(123456789))
+                .payment_hash(bitcoin::hashes::sha256::Hash::from_byte_array([0; 32]))
+                .payment_secret(PaymentSecret([0; 32]))
+                .description("test".to_string())
+                .min_final_cltv_expiry_delta(144)
+                .build_raw()
+                .unwrap();
+
+            assert!(kmc.sign_invoice(&invoice, Recipient::Node).is_err());
+        }
+    }
+
+    #[test]
+    fn test_channel_signer_transport_failure_returns_err() {
+        use lightning_signer::lightning::ln::channel_keys::{
+            DelayedPaymentBasepoint, HtlcBasepoint, RevocationBasepoint,
+        };
+
+        let mut mock_transport = MockTestTransport::new();
+        mock_transport.expect_call().times(2).returning(|_, _, _| Err(Error::Transport));
+
+        let secp_ctx = Secp256k1::new();
+        let dummy_pk = PublicKey::from_slice(&[2u8; 33]).unwrap();
+        let channel_keys = ChannelPublicKeys {
+            funding_pubkey: dummy_pk,
+            revocation_basepoint: RevocationBasepoint(dummy_pk),
+            payment_point: dummy_pk,
+            delayed_payment_basepoint: DelayedPaymentBasepoint(dummy_pk),
+            htlc_basepoint: HtlcBasepoint(dummy_pk),
+        };
+
+        let client = SignerClient::new(Arc::new(mock_transport), [2u8; 33], 1, channel_keys);
+
+        assert!(client.get_per_commitment_point(0, &secp_ctx).is_err());
+        assert!(client.release_commitment_secret(0).is_err());
+    }
+
+    #[test]
+    fn test_channel_signer_missing_secret_returns_err() {
+        use lightning_signer::lightning::ln::channel_keys::{
+            DelayedPaymentBasepoint, HtlcBasepoint, RevocationBasepoint,
+        };
+
+        let mut mock_transport = MockTestTransport::new();
+        mock_transport.expect_call().times(1).returning(|_, _, _| {
+            Ok(msgs::GetPerCommitmentPointReply { point: PubKey([2u8; 33]), secret: None }.as_vec())
+        });
+
+        let dummy_pk = PublicKey::from_slice(&[2u8; 33]).unwrap();
+        let channel_keys = ChannelPublicKeys {
+            funding_pubkey: dummy_pk,
+            revocation_basepoint: RevocationBasepoint(dummy_pk),
+            payment_point: dummy_pk,
+            delayed_payment_basepoint: DelayedPaymentBasepoint(dummy_pk),
+            htlc_basepoint: HtlcBasepoint(dummy_pk),
+        };
+
+        let client = SignerClient::new(Arc::new(mock_transport), [2u8; 33], 1, channel_keys);
+
+        assert!(client.release_commitment_secret(0).is_err());
+    }
+
+    #[test]
+    fn test_sign_onchain_tx_missing_witness_returns_err() {
+        use bitcoin::locktime::absolute::LockTime;
+        use bitcoin::psbt::Psbt;
+        use bitcoin::Amount;
+        use lightning::chain::transaction::OutPoint as LightningOutPoint;
+
+        let mut mock_transport = MockTestTransport::new();
+        mock_transport.expect_node_call().times(1).returning(|_| {
+            let empty_psbt = Psbt::from_unsigned_tx(Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![bitcoin::TxIn::default()],
+                output: vec![],
+            })
+            .unwrap();
+            let psbt = WithSize(vls_protocol::psbt::PsbtWrapper { inner: empty_psbt });
+            Ok(msgs::SignWithdrawalReply { psbt }.as_vec())
+        });
+
+        let kmc = make_test_keys_manager_client(Arc::new(mock_transport));
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        let desc = SpendableOutputDescriptor::StaticOutput {
+            outpoint: LightningOutPoint { txid: bitcoin::Txid::all_zeros(), index: 0 },
+            output: TxOut { value: Amount::from_sat(1000), script_pubkey: ScriptBuf::new() },
+            channel_keys_id: None,
+        };
+        assert!(kmc.sign_onchain_tx(&tx, &[&desc]).is_err());
+    }
+
+    #[test]
+    fn test_sign_onchain_tx_mismatched_unsigned_tx_returns_err() {
+        use bitcoin::locktime::absolute::LockTime;
+        use bitcoin::psbt::Psbt;
+        use bitcoin::Amount;
+        use lightning::chain::transaction::OutPoint as LightningOutPoint;
+
+        let mut mock_transport = MockTestTransport::new();
+        mock_transport.expect_node_call().times(1).returning(|_| {
+            // Return PSBT with 2 inputs while requested tx had 1 input
+            let mismatched_psbt = Psbt::from_unsigned_tx(Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![bitcoin::TxIn::default(), bitcoin::TxIn::default()],
+                output: vec![],
+            })
+            .unwrap();
+            let psbt = WithSize(vls_protocol::psbt::PsbtWrapper { inner: mismatched_psbt });
+            Ok(msgs::SignWithdrawalReply { psbt }.as_vec())
+        });
+
+        let kmc = make_test_keys_manager_client(Arc::new(mock_transport));
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        let desc = SpendableOutputDescriptor::StaticOutput {
+            outpoint: LightningOutPoint { txid: bitcoin::Txid::all_zeros(), index: 0 },
+            output: TxOut { value: Amount::from_sat(1000), script_pubkey: ScriptBuf::new() },
+            channel_keys_id: None,
+        };
+        assert!(kmc.sign_onchain_tx(&tx, &[&desc]).is_err());
     }
 }
