@@ -1,18 +1,12 @@
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, Criterion};
-use itertools::Itertools;
 use lightning_signer::{
-    bitcoin::{
-        secp256k1::{PublicKey, Secp256k1, SecretKey},
-    },
+    bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey},
     channel::{Channel, CommitmentType},
     lightning::{
-        ln::{
-            chan_utils::{self, HTLCOutputInCommitment},
-            PaymentHash,
-        },
-        sign::ChannelSigner,
+        ln::chan_utils::{self, HTLCOutputInCommitment},
+        types::payment::PaymentHash,
     },
     tx::tx::HTLCInfo2,
     util::{
@@ -62,7 +56,7 @@ fn provide_htlc(num_of_htlcs: u32) -> (Vec<HTLCInfo2>, Vec<HTLCInfo2>) {
             payment_hash: PaymentHash([idx as u8; 32]),
             cltv_expiry: idx << 16,
         })
-        .collect_vec();
+        .collect::<Vec<_>>();
 
     let received_htlcs = (offered_htlcs_num..offered_htlcs_num + received_htlcs_num)
         .map(|idx| HTLCInfo2 {
@@ -70,7 +64,7 @@ fn provide_htlc(num_of_htlcs: u32) -> (Vec<HTLCInfo2>, Vec<HTLCInfo2>) {
             payment_hash: PaymentHash([idx as u8; 32]),
             cltv_expiry: idx << 16,
         })
-        .collect_vec();
+        .collect::<Vec<_>>();
 
     (offered_htlcs, received_htlcs)
 }
@@ -122,7 +116,7 @@ fn sign_remote_commitment_bench(c: &mut Criterion) {
                 htlcs
             };
 
-            let keys = chan.make_counterparty_tx_keys(&remote_percommitment_point).unwrap();
+            let keys = chan.make_counterparty_tx_keys(&remote_percommitment_point);
 
             let redeem_scripts = build_tx_scripts(
                 &keys,
@@ -130,7 +124,7 @@ fn sign_remote_commitment_bench(c: &mut Criterion) {
                 test_config.to_countersignator,
                 &mut htlcs,
                 &parameters,
-                &chan.keys.pubkeys().funding_pubkey,
+                &chan.keys.pubkeys(&Secp256k1::new()).funding_pubkey,
                 &chan.setup.counterparty_points.funding_pubkey,
             )
             .expect("scripts");
@@ -153,7 +147,8 @@ fn sign_remote_commitment_bench(c: &mut Criterion) {
 
             let trusted_tx = commitment_tx.trust();
             let tx = trusted_tx.built_transaction();
-            let output_witscripts: Vec<_> = redeem_scripts.iter().map(|s| s.serialize()).collect();
+            let output_witscripts: Vec<_> =
+                redeem_scripts.iter().map(|s| s.as_bytes().to_vec()).collect();
 
             for received_htlc in received_htlcs.clone() {
                 node.add_keysend(
@@ -277,8 +272,8 @@ fn validate_revocation_bench(c: &mut Criterion) {
             );
 
             let parameters = channel_parameters.as_counterparty_broadcastable();
-            let keys = chan.make_counterparty_tx_keys(&remote_percommit_point)?;
-            let htlcs = Channel::htlcs_info2_to_oic(offered_htlcs.clone(), received_htlcs.clone());
+            let keys = chan.make_counterparty_tx_keys(&remote_percommit_point);
+            let htlcs = Channel::htlcs_info2_to_oic(&offered_htlcs, &received_htlcs);
 
             let redeem_scripts = build_tx_scripts(
                 &keys,
@@ -286,15 +281,16 @@ fn validate_revocation_bench(c: &mut Criterion) {
                 test_config.to_broadcaster,
                 &htlcs,
                 &parameters,
-                &chan.keys.pubkeys().funding_pubkey,
+                &chan.keys.pubkeys(&Secp256k1::new()).funding_pubkey,
                 &chan.setup.counterparty_points.funding_pubkey,
             )
             .expect("scripts");
 
-            let output_witscripts: Vec<_> = redeem_scripts.iter().map(|s| s.serialize()).collect();
+            let output_witscripts: Vec<_> =
+                redeem_scripts.iter().map(|s| s.as_bytes().to_vec()).collect();
 
             let commitment_tx = chan.make_counterparty_commitment_tx_with_keys(
-                keys,
+                &remote_percommit_point,
                 REV_COMMIT_NUM,
                 test_config.feerate_per_kw,
                 test_config.to_broadcaster,
