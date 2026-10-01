@@ -1,7 +1,7 @@
 ---
 layout: layouts/docs.njk
 title: Why Validating Signing?
-description: Why Lightning needs validating signers: problems with hot wallets and blind signing. How VLS enables non-custodial services at scale.
+description: Why Lightning needs validating signers - problems with hot wallets and blind signing. How VLS enables non-custodial services at scale.
 eleventyNavigation:
   key: Why Validating Signing
   parent: Overview

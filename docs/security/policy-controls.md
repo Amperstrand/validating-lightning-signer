@@ -32,7 +32,14 @@ Some validation rules will change with the evolution of the Lightning protocol -
   `policy-channel-contest-delay-range-counterparty`
 
 * Safe modes - the channel mode must be safe (e.g. not plain anchors, only zero-fee) <br>
-  `policy-channel-safe-mode`
+  `policy-channel-safe-type`
+
+* Original channel id reuse - the original id (an incrementing integer such as a
+  database primary key) used when creating a channel was potentially reused.
+  Given that channel creation messages can be received out of order this rule is
+  checked by ensuring the original id is higher than the highest forgotten
+  original channel id.<br>
+  `policy-channel-original-channel-id-reuse`
 
 ## Onchain Transactions (funding tx, simple sweeps)
 
@@ -81,7 +88,9 @@ Note that several rules may be checked in one comparison, in which case the pref
 * Format - version, locktime and sequence must be as specified in BOLT 3 <br>
   `policy-commitment-version`,
   `policy-commitment-locktime`,
-  `policy-commitment-sequence`
+  `policy-commitment-sequence`,
+  `policy-commitment-scripts`,
+  `policy-commitment-other`
 
 * Output - the outputs must be at most one to-local, at most one
   to-remote and HTLCs (and anchors, as below). <br>
@@ -166,8 +175,7 @@ Note that several rules may be checked in one comparison, in which case the pref
   but should we check anyway?
 
 * Retries - any retries of this operation must have same data <br>
-  `policy-commitment-retry-same` <br>
-  ACTION: remove. Revocation revokes all commitments with the same revocation key.
+  `policy-commitment-retry-same`
 
 * Anchors:
   - If neither `option_anchor_outputs` or `option_anchors_zero_fee_htlc`
@@ -248,7 +256,8 @@ following rules are checked:
 * Format - version, locktime and sequence must be as specified in BOLT 3 <br>
   `policy-htlc-version`,
   `policy-htlc-locktime`,
-  `policy-htlc-sequence`
+  `policy-htlc-sequence`,
+  `policy-htlc-other`
 
 * The HTLCTimeout locktime (`cltv_expiry`) must be reasonable <br>
   `policy-htlc-cltv-range` <br>

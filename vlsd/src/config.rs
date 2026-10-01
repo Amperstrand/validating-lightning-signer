@@ -149,7 +149,7 @@ pub struct SignerArgs {
     #[clap(long, value_parser = parse_velocity_control_spec, help = "fee velocity control e.g. hour:10000 (satoshi)")]
     pub fee_velocity_control: Option<VelocityControlSpec>,
 
-    #[clap(long, value_parser = parse_filter_rule, help = "policy filter rule, e.g. 'policy-channel-safe-mode:warn' or 'policy-channel-*:error'")]
+    #[clap(long, value_parser = parse_filter_rule, help = "policy filter rule, e.g. 'policy-channel-safe-type:warn' or 'policy-channel-*:error'")]
     pub policy_filter: Vec<FilterRule>,
 
     #[clap(
@@ -383,12 +383,12 @@ mod tests {
 
     #[test]
     fn parse_filter_rule_test() {
-        assert!(parse_filter_rule("policy-channel-safe-mode:warn").is_ok());
-        assert!(parse_filter_rule("policy-channel-safe-mode:foo").is_err());
-        assert!(parse_filter_rule("policy-channel-safe-mode").is_err());
-        assert!(parse_filter_rule("policy-channel-safe-mode:").is_err());
-        assert!(parse_filter_rule("policy-channel-safe-mode:*").is_err());
-        assert!(parse_filter_rule("policy-channel-safe-mode-*:warn").is_ok());
+        assert!(parse_filter_rule("policy-channel-safe-type:warn").is_ok());
+        assert!(parse_filter_rule("policy-channel-safe-type:foo").is_err());
+        assert!(parse_filter_rule("policy-channel-safe-type").is_err());
+        assert!(parse_filter_rule("policy-channel-safe-type:").is_err());
+        assert!(parse_filter_rule("policy-channel-safe-type:*").is_err());
+        assert!(parse_filter_rule("policy-channel-safe-type-*:warn").is_ok());
     }
 
     #[test]
@@ -414,7 +414,7 @@ mod tests {
             "--integration-test",
             "--recover-rpc=http://localhost:3000",
             "--policy-filter",
-            "policy-channel-safe-mode:warn",
+            "policy-channel-safe-type:warn",
             "--velocity-control",
             "hour:100",
             "--recover-to",
