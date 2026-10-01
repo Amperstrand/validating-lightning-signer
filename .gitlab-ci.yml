@@ -538,6 +538,7 @@ integration-lnrod-grpc-disaster-recovery:
     - source .venv/bin/activate
     - pip3 install -r requirements.txt
     - ./scripts/compile-proto
+    - python3 -m unittest discover -s tests -p 'test_recovery_test_utils.py' -v
     - SIGNER=vls-grpc  ./tests/integration-test.py --test-disaster bitcoind
   artifacts:
     when: always
