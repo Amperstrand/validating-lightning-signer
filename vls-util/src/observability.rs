@@ -13,7 +13,9 @@ use tracing_subscriber::EnvFilter;
 #[cfg(feature = "otlp")]
 use super::otlp::new_tracer_provider;
 #[cfg(feature = "otlp")]
-use opentelemetry::{global, trace::TracerProvider as _};
+use opentelemetry::trace::TracerProvider as _;
+#[cfg(feature = "otlp")]
+use opentelemetry_sdk::trace::SdkTracerProvider;
 #[cfg(feature = "otlp")]
 use tracing_opentelemetry::OpenTelemetryLayer;
 
@@ -55,26 +57,37 @@ pub fn init_tracing_subscriber<P: AsRef<Path>>(
     let default_subscriber =
         tracing_subscriber::registry().with(stdout_layer).with(file_layer).with(env_filter);
 
+    #[allow(unused_mut)]
+    let mut guard = OtelGuard::new(file_guard);
+
     #[cfg(feature = "otlp")]
     let default_subscriber = {
-        let tracer = new_tracer_provider()?.tracer(who.to_string());
+        let tracer_provider = new_tracer_provider()?;
+        let tracer = tracer_provider.tracer(who.to_string());
+        guard.tracer_provider = Some(tracer_provider);
         let otlp_trace_layer = OpenTelemetryLayer::new(tracer);
         default_subscriber.with(otlp_trace_layer)
     };
 
     match default_subscriber.try_init() {
-        Ok(_) => Ok(OtelGuard::new(file_guard)),
+        Ok(_) => Ok(guard),
         Err(err) => Err(Box::new(err)),
     }
 }
 
 pub struct OtelGuard {
     _file_appender_guard: WorkerGuard,
+    #[cfg(feature = "otlp")]
+    tracer_provider: Option<SdkTracerProvider>,
 }
 
 impl OtelGuard {
     pub fn new(file_appender_guard: WorkerGuard) -> Self {
-        Self { _file_appender_guard: file_appender_guard }
+        Self {
+            _file_appender_guard: file_appender_guard,
+            #[cfg(feature = "otlp")]
+            tracer_provider: None,
+        }
     }
 }
 
@@ -82,7 +95,9 @@ impl Drop for OtelGuard {
     /** Shut down the current tracer provider. This will invoke the shutdown method on all span processors. Span processors should export remaining spans before return. */
     fn drop(&mut self) {
         #[cfg(feature = "otlp")]
-        global::shutdown_tracer_provider();
+        if let Some(tracer_provider) = self.tracer_provider.take() {
+            let _ = tracer_provider.shutdown();
+        }
     }
 }
 

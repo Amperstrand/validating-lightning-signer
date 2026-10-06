@@ -189,6 +189,8 @@ rust-latest:
     - cargo build -p vls-persist --no-default-features --features no-std,kvv
     # run tests for otlp and observability crate
     - cargo test --package vls-proxy --lib --all-features -- util
+    # no other crate enables vls-util/otlp, so build and test it here
+    - cargo test --package vls-util --features otlp
     # ensure benches build
     - cargo bench --no-run
     # ensure vls crates build without developer flag
