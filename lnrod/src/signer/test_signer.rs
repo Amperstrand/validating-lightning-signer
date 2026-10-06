@@ -28,7 +28,7 @@ impl InMemorySignerFactory {
         params: &[u8; 32],
     ) -> InMemorySigner {
         let chan_id = byte_utils::slice_to_be64(&params[0..8]);
-        assert!(chan_id <= std::u32::MAX as u64); // Otherwise the params field wasn't created by us
+        assert!(chan_id <= u32::MAX as u64); // Otherwise the params field wasn't created by us
         let mut unique_start = Sha256::engine();
         unique_start.input(params);
         unique_start.input(&self.seed);
