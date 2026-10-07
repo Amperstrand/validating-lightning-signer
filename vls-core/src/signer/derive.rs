@@ -143,7 +143,7 @@ impl KeyDerive for LdkKeyDerive {
         secp_ctx: &Secp256k1<secp256k1::All>,
     ) -> (SecretKey, SecretKey, SecretKey, SecretKey, SecretKey, [u8; 32]) {
         let chan_id = byte_utils::slice_to_be64(&keys_id[0..8]);
-        assert!(chan_id <= core::u32::MAX as u64); // Otherwise the params field wasn't created by us
+        assert!(chan_id <= u32::MAX as u64); // Otherwise the params field wasn't created by us
         let mut unique_start = Sha256::engine();
         unique_start.input(keys_id);
         unique_start.input(seed);

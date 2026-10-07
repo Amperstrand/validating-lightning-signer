@@ -189,7 +189,7 @@ impl SignerProvider for KeysManager {
 
     fn generate_channel_keys_id(&self, _inbound: bool, _user_channel_id: u128) -> [u8; 32] {
         let child_ix = self.channel_child_index.fetch_add(1, Ordering::AcqRel);
-        assert!(child_ix <= std::u32::MAX as usize);
+        assert!(child_ix <= u32::MAX as usize);
         let mut id = [0; 32];
         id[0..8].copy_from_slice(&byte_utils::be64_to_array(child_ix as u64));
         id[8..16].copy_from_slice(&byte_utils::be64_to_array(self.starting_time_nanos as u64));
