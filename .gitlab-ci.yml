@@ -99,8 +99,56 @@ fuzz-channel:
   script:
     - export RUSTFLAGS="-Zallow-features=proc_macro_span"
     - cargo install cargo-fuzz || echo "cargo-fuzz install failed, likely due to licensing; continuing anyway"
-    - cargo fuzz run channel -- -runs=0 || echo "Fuzzing skipped due to missing license or setup"
-    - ./gitlab-cov-fuzz run --regression=$REGRESSION -- ./fuzz/target/x86_64-unknown-linux-gnu/release/channel || echo "gitlab-cov-fuzz not available; skipping"
+    - |
+      if command -v cargo-fuzz >/dev/null 2>&1; then
+        cargo fuzz run channel -- -runs=0
+      else
+        echo "cargo-fuzz not available; skipping fuzz run"
+      fi
+    - |
+      if [ -x ./gitlab-cov-fuzz ]; then
+        ./gitlab-cov-fuzz run --regression=$REGRESSION -- ./fuzz/target/x86_64-unknown-linux-gnu/release/channel
+      else
+        echo "gitlab-cov-fuzz not available; skipping regression"
+      fi
+
+fuzz-channel-enforcing:
+  tags: [ $RUNNER_TAG ]
+  rules: *skip_on_renovate
+  image: 'rustlang/rust:nightly'
+  extends: .fuzz_base
+  stage: test
+  cache:
+    key: vls-fuzz-enforcing
+    paths:
+      - .cache/cargo
+  needs:
+    - rust-msrv
+  timeout: 90m
+  variables:
+    RUNNER_SCRIPT_TIMEOUT: 80m
+    COVFUZZ_USE_REGISTRY: "true"
+    COVFUZZ_CORPUS_NAME: "channel_enforcing"
+  script:
+    - export RUSTFLAGS="-Zallow-features=proc_macro_span --cfg=fuzzing"
+    # Harness tests are not part of the root workspace. Run them before the fuzzer so a
+    # stale seed or a bad crash oracle fails this job even when cargo-fuzz is missing.
+    - cargo test --manifest-path fuzz/Cargo.toml --lib
+    - mkdir -p fuzz/corpus/channel_enforcing
+    - cp -a fuzz/seeds/channel_enforcing/. fuzz/corpus/channel_enforcing/
+    - cargo install cargo-fuzz || echo "cargo-fuzz install failed, likely due to licensing; continuing anyway"
+    - |
+      if command -v cargo-fuzz >/dev/null 2>&1; then
+        cargo fuzz run channel_enforcing -- -runs=0
+      else
+        echo "cargo-fuzz not available; skipping fuzz run"
+      fi
+    - |
+      if [ -x ./gitlab-cov-fuzz ]; then
+        ./gitlab-cov-fuzz run --regression=$REGRESSION -- ./fuzz/target/x86_64-unknown-linux-gnu/release/channel_enforcing
+      else
+        echo "gitlab-cov-fuzz not available; skipping regression"
+      fi
 
 random-scheduler:
   tags: [ $RUNNER_TAG ]
