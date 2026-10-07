@@ -15,7 +15,7 @@ use lnrod::signer::SIGNER_NAMES;
 
 fn main() -> Result<()> {
     let app = App::new("lnrod")
-        .help("Lightning Rod Node")
+        .about("Lightning Rod Node")
         .arg(
             Arg::new("lnport")
                 .help("Lightning peer listen port")
