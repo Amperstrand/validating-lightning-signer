@@ -1,5 +1,4 @@
 use bitcoin_hashes::sha256::Hash as Sha256Hash;
-use bitcoin_hashes::Hash;
 use clap::{Arg, ArgMatches, Command};
 use lightning_storage_server::client::{ClientError, PrivAuth, PrivClient};
 use lightning_storage_server::Value;
@@ -55,7 +54,7 @@ fn info_subcommand(_rpc_url: &str) -> Result<(), Box<dyn std::error::Error>> {
 // Auth and hmac secret
 fn make_auth() -> Result<(PrivAuth, Vec<u8>), Box<dyn std::error::Error>> {
     let secret_key = secret_key()?;
-    let hmac_secret = Sha256Hash::hash(&secret_key[..]).to_byte_array();
+    let hmac_secret = Sha256Hash::hash(secret_key.as_secret_bytes()).to_byte_array();
     let auth = PrivAuth::new_for_client(&secret_key, &server_public_key()?);
     Ok((auth, hmac_secret.to_vec()))
 }

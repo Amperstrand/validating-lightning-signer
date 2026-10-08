@@ -5,13 +5,15 @@ use crate::util::{compute_shared_hmac, prepare_value_for_put, process_value_from
 use crate::Value;
 use log::{debug, error};
 use secp256k1::rand::rngs::OsRng;
-use secp256k1::rand::RngCore;
+use secp256k1::rand::TryRngCore;
 use secp256k1::PublicKey;
 use thiserror::Error;
 use tonic::{transport, Request};
 
 #[derive(Debug, Error)]
 pub enum ClientError {
+    #[error("nonce generation failed")]
+    Random(#[from] secp256k1::rand::rand_core::OsError),
     #[error("transport error")]
     Connect(#[from] transport::Error),
     #[error("API error")]
@@ -147,7 +149,7 @@ impl PrivClient {
         let mut nonce = Vec::with_capacity(32);
         nonce.resize(32, 0);
         let mut rng = OsRng;
-        rng.fill_bytes(&mut nonce);
+        rng.try_fill_bytes(&mut nonce)?;
 
         debug!("get request '{}'", key_prefix);
 

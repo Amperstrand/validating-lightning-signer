@@ -10,11 +10,10 @@ use lightning_signer::persist::{ExternalPersistHelper, Mutations};
 use lightning_signer::signer::derive::KeyDerivationStyle;
 use lightning_signer::signer::my_keys_manager::MyKeysManager;
 use lightning_signer::signer::ClockStartingTimeFactory;
-use lightning_storage_server::client::Auth;
 use log::{info, LevelFilter};
 use secp256k1::{rand, rand::RngCore};
 use vls_frontend::external_persist::lss::Client;
-use vls_frontend::external_persist::ExternalPersist;
+use vls_frontend::external_persist::{Auth, ExternalPersist};
 
 // Notes on signer protocol adjustments.
 //

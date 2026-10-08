@@ -9,3 +9,6 @@ pub mod chacha20;
 pub mod util;
 
 pub use model::Value;
+
+// Expose the key types used by the storage client API.
+pub use secp256k1;
