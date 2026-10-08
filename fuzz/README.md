@@ -25,8 +25,10 @@ See also https://www.wzdftpd.net/blog/rust-fuzzers.html
 |--------|--------|-------------|
 | `channel` | permissive | Explores the channel state machine; policy violations are logged, not fatal |
 | `channel_enforcing` | enforcing | Same harness with production-style policy; expected rejections are non-crashing |
+| `node_channel_enforcing` | enforcing | Bare node: create, setup, forget, stub prune, mutual close, then commitment actions |
 
-Both targets take a `Vec<Action>` as input (see `fuzz/src/channel.rs`).
+`channel` and `channel_enforcing` take a `Vec<Action>` (see `fuzz/src/channel.rs`).
+`node_channel_enforcing` takes a `Vec<LifecycleAction>` (see `fuzz/src/node_channel.rs`).
 
 `channel_enforcing` covers holder commitments and revocations, counterparty commitments
 and revocations (with per-commitment secrets that chain), and received and offered HTLCs.
@@ -34,9 +36,21 @@ Each offered HTLC is registered as a keysend payment first, because enforcing po
 outgoing funds that are neither invoiced nor routed. Any policy rejection ends the run; only a
 non-policy error, or a deliberately bad action being accepted, is a crash.
 
+`node_channel_enforcing` starts from `init_node` with no channel. It calls `new_channel`,
+`setup_channel`, `forget_channel`, and `get_heartbeat` after a few empty blocks. A successful
+setup attaches the commitment harness. Mutual close uses that harness's balances. Chain-monitor
+completion (funding transactions, sweeps, `MIN_DEPTH`) is not part of this target.
+
+Lifecycle preconditions (`channel does not exist`, `channel not ready`, `channel already ready
+with different setup`, `too many channels`) and rejected setups or channel opens leave node
+state unchanged, so the run skips them and continues. A policy rejection from mutual close or a
+commitment action ends the run. Each permanent channel id must resolve back to its own channel,
+and the heartbeat tip must match the chain tracker. An internal error, an unrecognized status, a
+broken check, or a tagged-bad action that is accepted is a crash.
+
 ### `RUSTFLAGS`
 
-Enforcing-mode tests and the `channel_enforcing` target require:
+Enforcing-mode tests and the `channel_enforcing` and `node_channel_enforcing` targets require:
 
 ```bash
 export RUSTFLAGS="-Zallow-features=proc_macro_span --cfg=fuzzing"
@@ -55,12 +69,17 @@ Enforcing channel fuzzing:
 
 * `./scripts/fuzz-enforcing`
 
+Enforcing node-channel lifecycle fuzzing:
+
+* `./scripts/fuzz-node-channel`
+
 Or directly:
 
 ```bash
 cd fuzz
 export RUSTFLAGS="-Zallow-features=proc_macro_span --cfg=fuzzing"
 cargo +nightly fuzz run channel_enforcing
+cargo +nightly fuzz run node_channel_enforcing
 ```
 
 Unit tests for the harness (including enforcing-mode cases):
@@ -76,7 +95,8 @@ AFL (permissive only):
 
 ## Seed corpus
 
-Checked-in seeds live under `seeds/channel_enforcing/`. The `corpus/` directory is
+Checked-in seeds live under `seeds/channel_enforcing/` and `seeds/node_channel_enforcing/`.
+The `corpus/` directory is
 gitignored because libFuzzer writes there during local runs; copy seeds before fuzzing:
 
 ```bash
@@ -94,6 +114,7 @@ You can reproduce the crash with:
 
 * `cargo fuzz run channel ARTIFACT`
 * `cargo fuzz run channel_enforcing ARTIFACT`
+* `cargo fuzz run node_channel_enforcing ARTIFACT`
 
 or for AFL:
 

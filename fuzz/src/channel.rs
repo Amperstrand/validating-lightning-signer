@@ -20,6 +20,8 @@ use secp256k1::ecdsa::Signature;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::encoding::{encode_int_in_range, push_variant};
+
 /// Per-direction in-flight HTLC cap for this harness.
 ///
 /// `lightning::ln::chan_utils::max_htlcs` returns 483 for non-zero-fee channels and is documented
@@ -100,10 +102,6 @@ pub fn decode_fuzz_actions(bytes: &[u8]) -> Option<Vec<Action>> {
 
 const ACTION_VARIANT_COUNT: u64 = 10;
 
-fn variant_selector(variant_index: u64) -> u32 {
-    (((variant_index << 32) + ACTION_VARIANT_COUNT - 1) / ACTION_VARIANT_COUNT) as u32
-}
-
 fn push_bool(bytes: &mut Vec<u8>, value: bool) {
     bytes.push(u8::from(value));
 }
@@ -112,79 +110,46 @@ fn push_u8(bytes: &mut Vec<u8>, value: u8) {
     bytes.push(value);
 }
 
-fn push_u32_le(bytes: &mut Vec<u8>, value: u32) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-fn encode_int_in_range_u16(value: u16, max: u16) -> Vec<u8> {
-    let mut prefix = Vec::new();
-    // `int_in_range` for u16 reads up to two bytes when max > 255.
-    if search_int_in_range(&mut prefix, value, 0, max, 2) {
-        return prefix;
-    }
-    panic!("could not encode u16 in range 0..={max} for value {value}");
-}
-
-fn search_int_in_range(
-    prefix: &mut Vec<u8>,
-    value: u16,
-    min: u16,
-    max: u16,
-    max_len: usize,
-) -> bool {
-    if prefix.len() == max_len {
-        let mut u = Unstructured::new(prefix);
-        return u.int_in_range(min..=max).ok() == Some(value);
-    }
-    for byte in 0u8..=255 {
-        prefix.push(byte);
-        if search_int_in_range(prefix, value, min, max, max_len) {
-            return true;
-        }
-        prefix.pop();
-    }
-    false
-}
-
-fn encode_action(action: &Action) -> Vec<u8> {
+pub(crate) fn encode_action(action: &Action) -> Vec<u8> {
     let mut bytes = Vec::new();
+    let variant = |bytes: &mut Vec<u8>, index| push_variant(bytes, index, ACTION_VARIANT_COUNT);
     match action {
         Action::AddHtlc { cltv_expiry, is_offered } => {
-            push_u32_le(&mut bytes, variant_selector(0));
+            variant(&mut bytes, 0);
             push_u8(&mut bytes, *cltv_expiry);
             push_bool(&mut bytes, *is_offered);
         }
         Action::FulfillHtlc(index, is_offered) => {
-            push_u32_le(&mut bytes, variant_selector(1));
-            bytes.extend(encode_int_in_range_u16(*index, MAX_HTLCS));
+            variant(&mut bytes, 1);
+            bytes.extend(encode_int_in_range(*index, MAX_HTLCS));
             push_bool(&mut bytes, *is_offered);
         }
         Action::ValidateHolder() => {
-            push_u32_le(&mut bytes, variant_selector(2));
+            variant(&mut bytes, 2);
         }
         Action::Revoke => {
-            push_u32_le(&mut bytes, variant_selector(3));
+            variant(&mut bytes, 3);
         }
         Action::RevokeOld(value) => {
-            push_u32_le(&mut bytes, variant_selector(4));
+            variant(&mut bytes, 4);
             push_u8(&mut bytes, *value);
         }
         Action::SignCounterparty() => {
-            push_u32_le(&mut bytes, variant_selector(5));
+            variant(&mut bytes, 5);
         }
         Action::ValidateCounterpartyRevocation() => {
-            push_u32_le(&mut bytes, variant_selector(6));
+            variant(&mut bytes, 6);
         }
         Action::ValidateOldCounterpartyRevocation(value) => {
-            push_u32_le(&mut bytes, variant_selector(7));
+            variant(&mut bytes, 7);
             push_u8(&mut bytes, *value);
         }
         Action::BadRevokeFuture(value) => {
-            push_u32_le(&mut bytes, variant_selector(8));
+            variant(&mut bytes, 8);
             push_u8(&mut bytes, *value);
         }
         Action::BadValidateCounterpartyRevocationFuture(value) => {
-            push_u32_le(&mut bytes, variant_selector(9));
+            variant(&mut bytes, 9);
             push_u8(&mut bytes, *value);
         }
     }
@@ -237,15 +202,65 @@ impl ChannelFuzz {
         let policy = make_policy(mode);
         let (min_cltv_delay, max_cltv_delay) = (policy.min_delay as u32, policy.max_delay as u32);
         let (node, channel_id) = init(mode, policy);
+        let (to_broadcaster_value_sat, to_countersigner_value_sat) =
+            initial_holder_tx_balances(mode);
+        let mut fuzz = Self::assemble(
+            mode,
+            node,
+            channel_id,
+            to_broadcaster_value_sat,
+            to_countersigner_value_sat,
+            min_cltv_delay,
+            max_cltv_delay,
+        );
+        if mode == PolicyMode::Enforcing {
+            // Counterparty commitment 0 is signed during funding in a real node. Without it,
+            // enforcing policy rejects every later counterparty commitment and revocation.
+            fuzz.sign_counterparty(0).expect("sign initial counterparty commitment");
+        }
+        fuzz
+    }
+
+    /// Attach an enforcing harness to a channel that setup has already made ready.
+    ///
+    /// Signs counterparty commitment 0, matching [`Self::with_policy`] in enforcing mode.
+    /// The node keeps whatever validator the caller installed.
+    pub(crate) fn from_ready(
+        node: Arc<Node>,
+        channel_id: ChannelId,
+        to_broadcaster_value_sat: u64,
+        to_countersigner_value_sat: u64,
+    ) -> Result<Self, Status> {
+        let policy = make_policy(PolicyMode::Enforcing);
+        let mut fuzz = Self::assemble(
+            PolicyMode::Enforcing,
+            node,
+            channel_id,
+            to_broadcaster_value_sat,
+            to_countersigner_value_sat,
+            policy.min_delay as u32,
+            policy.max_delay as u32,
+        );
+        fuzz.sign_counterparty(0)?;
+        Ok(fuzz)
+    }
+
+    fn assemble(
+        mode: PolicyMode,
+        node: Arc<Node>,
+        channel_id: ChannelId,
+        to_broadcaster_value_sat: u64,
+        to_countersigner_value_sat: u64,
+        min_cltv_delay: u32,
+        max_cltv_delay: u32,
+    ) -> Self {
         let dummy_secret = secp256k1::SecretKey::from_slice(&[1; 32]).unwrap();
         let dummy_point = secp256k1::PublicKey::from_str(
             "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
         )
         .unwrap();
         let dummy_sig = Signature::from_compact(&[0; 64]).unwrap();
-        let (to_broadcaster_value_sat, to_countersigner_value_sat) =
-            initial_holder_tx_balances(mode);
-        let mut fuzz = Self {
+        Self {
             holder_commitment_number: 0,
             cp_commitment_number: 0,
             holder_tx: CommitmentInfo2 {
@@ -268,13 +283,15 @@ impl ChannelFuzz {
             dummy_point,
             dummy_secret,
             cp_commitment_seed: [2; 32],
-        };
-        if mode == PolicyMode::Enforcing {
-            // Counterparty commitment 0 is signed during funding in a real node. Without it,
-            // enforcing policy rejects every later counterparty commitment and revocation.
-            fuzz.sign_counterparty(0).expect("sign initial counterparty commitment");
         }
-        fuzz
+    }
+
+    /// Counterparty balance in the harness oracle, in satoshis.
+    ///
+    /// This is the value stored on the commitment, before the holder-side fee is subtracted
+    /// inside validate and sign.
+    pub(crate) fn counterparty_value_sat(&self) -> u64 {
+        self.holder_tx.to_countersigner_value_sat
     }
 
     /// Run actions under permissive policy.
@@ -319,7 +336,7 @@ impl ChannelFuzz {
         RunOutcome::Completed
     }
 
-    fn apply_action(&mut self, action: Action) -> Result<(), Status> {
+    pub(crate) fn apply_action(&mut self, action: Action) -> Result<(), Status> {
         match action {
             Action::ValidateHolder() => {
                 self.validate_current_holder()?;
@@ -530,7 +547,7 @@ impl ChannelFuzz {
     }
 }
 
-fn is_bad_action(action: &Action) -> bool {
+pub(crate) fn is_bad_action(action: &Action) -> bool {
     matches!(
         action,
         Action::BadRevokeFuture(count) if *count > 0
@@ -557,7 +574,7 @@ fn classify_enforcing_error(status: Status) -> RunOutcome {
 ///
 /// Other codes, including [`Code::InvalidArgument`] and non-policy failed-precondition
 /// messages (`"transaction format:"`, `"script format:"`, …), are not expected fuzz noise.
-fn is_expected_policy_status(status: &Status) -> bool {
+pub(crate) fn is_expected_policy_status(status: &Status) -> bool {
     match status.code() {
         Code::FailedPrecondition => status.message().contains("policy failure:"),
         Code::Temporary => true,
@@ -574,18 +591,21 @@ fn make_channel_setup(mode: PolicyMode) -> lightning_signer::channel::ChannelSet
     setup
 }
 
+/// Channel value used by the test channel setup and this harness.
+pub(crate) const CHANNEL_VALUE_SAT: u64 = 3_000_000;
+
 /// Counterparty balance at open, enough for 50 concurrent 2_000 sat received HTLCs.
-const ENFORCING_PUSH_SAT: u64 = 100_000;
+pub(crate) const ENFORCING_PUSH_SAT: u64 = 100_000;
 
 /// Initial holder commitment balances in the harness oracle (sat, before fee deduction in validate).
 fn initial_holder_tx_balances(mode: PolicyMode) -> (u64, u64) {
     match mode {
-        PolicyMode::Permissive => (3_000_000, 0),
-        PolicyMode::Enforcing => (3_000_000 - ENFORCING_PUSH_SAT, ENFORCING_PUSH_SAT),
+        PolicyMode::Permissive => (CHANNEL_VALUE_SAT, 0),
+        PolicyMode::Enforcing => (CHANNEL_VALUE_SAT - ENFORCING_PUSH_SAT, ENFORCING_PUSH_SAT),
     }
 }
 
-fn make_policy(mode: PolicyMode) -> SimplePolicy {
+pub(crate) fn make_policy(mode: PolicyMode) -> SimplePolicy {
     let mut policy = make_simple_policy(bitcoin::Network::Testnet, OptionizedSimplePolicy::new());
     if mode == PolicyMode::Permissive {
         policy.filter = PolicyFilter::new_permissive();
