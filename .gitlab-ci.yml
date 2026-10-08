@@ -97,6 +97,8 @@ fuzz-channel:
     COVFUZZ_USE_REGISTRY: "true"
     COVFUZZ_CORPUS_NAME: "channel"
   script:
+    # CARGO_HOME is overridden for caching, so `cargo install` puts binaries outside the image PATH.
+    - export PATH="$CARGO_HOME/bin:$PATH"
     - export RUSTFLAGS="-Zallow-features=proc_macro_span"
     - cargo install cargo-fuzz || echo "cargo-fuzz install failed, likely due to licensing; continuing anyway"
     - |
@@ -130,6 +132,8 @@ fuzz-channel-enforcing:
     COVFUZZ_USE_REGISTRY: "true"
     COVFUZZ_CORPUS_NAME: "channel_enforcing"
   script:
+    # CARGO_HOME is overridden for caching, so `cargo install` puts binaries outside the image PATH.
+    - export PATH="$CARGO_HOME/bin:$PATH"
     - export RUSTFLAGS="-Zallow-features=proc_macro_span --cfg=fuzzing"
     # Harness tests are not part of the root workspace. Run them before the fuzzer so a
     # stale seed or a bad crash oracle fails this job even when cargo-fuzz is missing.
@@ -168,6 +172,8 @@ fuzz-node-channel-enforcing:
     COVFUZZ_USE_REGISTRY: "true"
     COVFUZZ_CORPUS_NAME: "node_channel_enforcing"
   script:
+    # CARGO_HOME is overridden for caching, so `cargo install` puts binaries outside the image PATH.
+    - export PATH="$CARGO_HOME/bin:$PATH"
     - export RUSTFLAGS="-Zallow-features=proc_macro_span --cfg=fuzzing"
     # Harness tests are not part of the root workspace. Run them before the fuzzer so a
     # stale seed or a bad crash oracle fails this job even when cargo-fuzz is missing.
