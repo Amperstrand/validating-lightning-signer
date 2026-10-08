@@ -695,7 +695,9 @@ impl Channel {
         let next_commit_num = state.next_counterparty_commit_num;
 
         // we can supply the counterparty's commitment point for the following cases:
-        // - the commitment number is the current or previous one the counterparty signed (we received the point)
+        // - the commitment number is the current or previous one the counterparty signed (we received the point):
+        //     num == next - 1 -> current_counterparty_point
+        //     num == next - 2 -> previous_counterparty_point
         // - the commitment number is older than that (the commitment was revoked and we received the secret)
 
         if next_commit_num < commitment_number + 1 {
@@ -705,7 +707,7 @@ impl Channel {
             None
         } else if next_commit_num == commitment_number + 1 {
             state.current_counterparty_point
-        } else if next_commit_num == commitment_number {
+        } else if next_commit_num == commitment_number + 2 {
             state.previous_counterparty_point
         } else if let Some(secrets) = state.counterparty_secrets.as_ref() {
             let secret = secrets.get_secret(INITIAL_COMMITMENT_NUMBER - commitment_number);
@@ -3194,11 +3196,14 @@ impl Channel {
         let (is_counterparty_tx, info) = self.get_commitment_info(tx, commitment_number)?;
 
         let per_commitment_point = if is_counterparty_tx {
-            // Safe to unwrap: get_commitment_info above already validated the commitment_number
-            // so point must exist unless state is inconsistent.
-            self.get_counterparty_commitment_point(commitment_number).unwrap()
+            self.get_counterparty_commitment_point(commitment_number).ok_or_else(|| {
+                internal_error(format!(
+                    "counterparty commitment point not available for commitment number {}",
+                    commitment_number
+                ))
+            })?
         } else {
-            self.get_per_commitment_point(commitment_number).unwrap()
+            self.get_per_commitment_point(commitment_number)?
         };
 
         let txkeys = if is_counterparty_tx {
