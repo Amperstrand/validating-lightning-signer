@@ -535,6 +535,13 @@ impl State {
         // - mutual closed
         // - unilateral closed, and our output, as well as all HTLCs were swept
         // and, the last confirmation is buried
+        //
+        // Additionally (fallback):
+        // - we swept our to-us output, and at least MAX_CLOSING_DEPTH blocks have
+        //   passed since -- even if some second-level HTLC outputs are still tracked
+        //   (and may never be swept by us, e.g. the peer's refund output).
+        //   This guards against channels that would otherwise never become done,
+        //   keeping them counted against MAX_CHANNELS forever.
 
         if self.deep_enough_and_saw_node_forget(self.funding_double_spent_height, MIN_DEPTH) {
             debug!(
@@ -552,6 +559,15 @@ impl State {
 
         if self.deep_enough_and_saw_node_forget(self.closing_swept_height, MIN_DEPTH) {
             debug!("{} is_done because closing swept {} blocks ago", self.channel_id(), MIN_DEPTH);
+            return true;
+        }
+
+        if self.deep_enough_and_saw_node_forget(self.our_output_swept_height, MAX_CLOSING_DEPTH) {
+            debug!(
+                "{} is_done because our output swept {} blocks ago (fallback)",
+                self.channel_id(),
+                MAX_CLOSING_DEPTH
+            );
             return true;
         }
 
@@ -2328,6 +2344,37 @@ mod tests {
             state.saw_forget_channel = true;
         }
         assert!(base2.is_done());
+
+        // Fallback: our to-us output swept, but a tracked second-level HTLC output
+        // was never swept (closing_swept_height stays None). After
+        // MAX_CLOSING_DEPTH blocks the channel must still become done so it isn't
+        // held against MAX_CHANNELS forever.
+        let base3 = ChainMonitorBase::new(outpoint, MAX_CLOSING_DEPTH + 10, &chan_id);
+        {
+            let mut state = base3.get_state();
+            state.our_output_swept_height = Some(10);
+            state.saw_forget_channel = true;
+        }
+        assert!(base3.is_done());
+
+        // Not done until the forget_channel message has been seen, even though
+        // our output was swept long ago.
+        let base4 = ChainMonitorBase::new(outpoint, MAX_CLOSING_DEPTH + 10, &chan_id);
+        {
+            let mut state = base4.get_state();
+            state.our_output_swept_height = Some(10);
+        }
+        assert!(!base4.is_done());
+
+        // And not done if our output swept less than MAX_CLOSING_DEPTH blocks ago.
+        // height 2100, swept at 2000 => depth 101 < MAX_CLOSING_DEPTH (2016)
+        let base5 = ChainMonitorBase::new(outpoint, MAX_CLOSING_DEPTH + 84, &chan_id);
+        {
+            let mut state = base5.get_state();
+            state.our_output_swept_height = Some(2000);
+            state.saw_forget_channel = true;
+        }
+        assert!(!base5.is_done());
     }
 
     #[test]
