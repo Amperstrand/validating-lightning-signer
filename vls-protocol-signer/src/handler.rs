@@ -22,7 +22,7 @@ use vls_protocol::msgs::SignBolt12V2Reply;
 use vls_protocol::psbt::PsbtWrapper;
 
 use bitcoin::bech32::Fe32;
-use bitcoin::bip32::{DerivationPath, KeySource};
+use bitcoin::bip32::{ChildNumber, DerivationPath, KeySource};
 use bitcoin::blockdata::script;
 use bitcoin::consensus::deserialize;
 use bitcoin::psbt::Psbt;
@@ -1354,8 +1354,22 @@ impl Handler for ChannelHandler {
                     Some(ScriptBuf::from_bytes(m.remote_shutdown_script.as_slice().to_vec()))
                 };
 
-                // FIXME
-                let holder_shutdown_key_path = DerivationPath::master();
+                // CLN sends the layer-1 wallet child when the upfront shutdown
+                // script is one of ours. An empty path means the script is absent
+                // or must be allowlisted. Wallet children are never hardened, and
+                // xpub allowlist matching cannot derive hardened children.
+                let holder_shutdown_key_path = match m.local_shutdown_wallet_index {
+                    Some(index) if holder_shutdown_script.is_some() => {
+                        let child = ChildNumber::from_normal_idx(index).map_err(|_| {
+                            Status::invalid_argument(format!(
+                                "hardened local_shutdown_wallet_index: {}",
+                                index
+                            ))
+                        })?;
+                        DerivationPath::from(vec![child])
+                    }
+                    _ => DerivationPath::master(),
+                };
                 let setup = ChannelSetup {
                     is_outbound: m.is_outbound,
                     channel_value_sat: m.channel_value,
@@ -2009,6 +2023,8 @@ fn extract_htlcs(htlcs: &[Htlc]) -> (Vec<HTLCInfo2>, Vec<HTLCInfo2>) {
 mod tests {
     use super::*;
     use crate::test_utils::{channel_entry_with_id, SignerTestHarnessBuilder};
+    use crate::util::commitment_type_to_channel_type;
+    use bitcoin::hashes::Hash;
     use lightning_signer::channel::{ChannelId, CommitmentType};
     use lightning_signer::policy::validator::EnforcementState;
     use lightning_signer::util::status::{Code, Status};
@@ -2246,5 +2262,186 @@ mod tests {
         let reply = reply.as_any().downcast_ref::<msgs::CheckChannelStateSyncReply>().unwrap();
         assert!(reply.state_matches);
         assert!(reply.signer_channel_entry_json.is_none());
+    }
+
+    fn pubkey_with_tag(tag: u8) -> PubKey {
+        let secp = Secp256k1::signing_only();
+        let secret = SecretKey::from_slice(&[tag; 32]).expect("secret");
+        PubKey(PublicKey::from_secret_key(&secp, &secret).serialize())
+    }
+
+    fn new_root() -> RootHandler {
+        SignerTestHarnessBuilder::new().with_network(Network::Regtest).build().root_handler()
+    }
+
+    enum WalletScript {
+        Native,
+        Wrapped,
+        Taproot,
+    }
+
+    fn wallet_shutdown_script(node: &Node, index: u32, kind: WalletScript) -> ScriptBuf {
+        let path = to_derivation_path(&[index]);
+        let address = match kind {
+            WalletScript::Native => node.get_native_address(&path),
+            WalletScript::Wrapped => node.get_wrapped_address(&path),
+            WalletScript::Taproot => node.get_taproot_address(&path),
+        };
+        address.expect("wallet address").script_pubkey()
+    }
+
+    fn foreign_xpub(network: Network) -> bitcoin::bip32::Xpub {
+        let secp = Secp256k1::new();
+        let xpriv = bitcoin::bip32::Xpriv::new_master(network, &[5u8; 32]).expect("xpriv");
+        bitcoin::bip32::Xpub::from_priv(&secp, &xpriv)
+    }
+
+    fn xpub_child_p2wpkh(xpub: &bitcoin::bip32::Xpub, index: u32, network: Network) -> ScriptBuf {
+        let secp = Secp256k1::new();
+        let child = xpub.derive_pub(&secp, &to_derivation_path(&[index])).expect("child");
+        let pubkey = bitcoin::CompressedPublicKey(child.public_key);
+        Address::p2wpkh(&pubkey, network).script_pubkey()
+    }
+
+    fn assert_setup_ok(reply: Result<Box<dyn SerBolt>>) {
+        let reply = reply.expect("setup channel");
+        assert!(reply.as_any().downcast_ref::<msgs::SetupChannelReply>().is_some());
+    }
+
+    fn foreign_p2wpkh(network: Network) -> (ScriptBuf, String) {
+        let secp = Secp256k1::signing_only();
+        let secret = SecretKey::from_slice(&[9u8; 32]).expect("secret");
+        let pubkey = bitcoin::CompressedPublicKey(PublicKey::from_secret_key(&secp, &secret));
+        let address = Address::p2wpkh(&pubkey, network);
+        (address.script_pubkey(), address.to_string())
+    }
+
+    fn setup_channel_msg(script: &[u8], wallet_index: Option<u32>) -> msgs::SetupChannel {
+        msgs::SetupChannel {
+            is_outbound: true,
+            channel_value: 3_000_000,
+            push_value: 0,
+            funding_txid: bitcoin::Txid::from_byte_array([2u8; 32]),
+            funding_txout: 0,
+            to_self_delay: 6,
+            local_shutdown_script: Octets(script.to_vec()),
+            local_shutdown_wallet_index: wallet_index,
+            remote_basepoints: Basepoints {
+                revocation: pubkey_with_tag(3),
+                payment: pubkey_with_tag(4),
+                htlc: pubkey_with_tag(5),
+                delayed_payment: pubkey_with_tag(6),
+            },
+            remote_funding_pubkey: pubkey_with_tag(7),
+            remote_to_self_delay: 7,
+            remote_shutdown_script: Octets::EMPTY,
+            channel_type: commitment_type_to_channel_type(CommitmentType::StaticRemoteKey).into(),
+        }
+    }
+
+    fn open_and_setup(
+        root: &RootHandler,
+        dbid: u64,
+        script: &[u8],
+        wallet_index: Option<u32>,
+    ) -> Result<Box<dyn SerBolt>> {
+        let peer_id = pubkey_with_tag(2);
+        root.handle(Message::NewChannel(msgs::NewChannel { peer_id: peer_id.clone(), dbid }))?;
+        let channel = root.for_new_client(dbid, peer_id, dbid);
+        channel.handle(Message::SetupChannel(setup_channel_msg(script, wallet_index)))
+    }
+
+    fn assert_shutdown_script_rejected(
+        root: &RootHandler,
+        dbid: u64,
+        script: &[u8],
+        wallet_index: Option<u32>,
+    ) {
+        let status = status_from(
+            open_and_setup(root, dbid, script, wallet_index).expect_err("shutdown script rejected"),
+        );
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(
+            status.message(),
+            "policy failure: validate_setup_channel: \
+             holder_shutdown_script is not in wallet or allowlist"
+        );
+    }
+
+    #[test]
+    fn setup_channel_accepts_wallet_shutdown_script() {
+        let root = new_root();
+        let kinds = [WalletScript::Native, WalletScript::Wrapped, WalletScript::Taproot];
+        for (dbid, kind) in (1u64..).zip(kinds) {
+            let script = wallet_shutdown_script(root.node(), 7, kind);
+            assert_setup_ok(open_and_setup(&root, dbid, script.as_bytes(), Some(7)));
+        }
+    }
+
+    #[test]
+    fn setup_channel_accepts_highest_normal_wallet_index() {
+        let root = new_root();
+        let index = (1u32 << 31) - 1;
+        let script = wallet_shutdown_script(root.node(), index, WalletScript::Native);
+        assert_setup_ok(open_and_setup(&root, 1, script.as_bytes(), Some(index)));
+    }
+
+    #[test]
+    fn setup_channel_rejects_shutdown_script_that_does_not_match_path() {
+        let root = new_root();
+        let script = wallet_shutdown_script(root.node(), 7, WalletScript::Native);
+        assert_shutdown_script_rejected(&root, 1, script.as_bytes(), None);
+        assert_shutdown_script_rejected(&root, 2, script.as_bytes(), Some(8));
+        let (foreign, _) = foreign_p2wpkh(root.node().network());
+        assert_shutdown_script_rejected(&root, 3, foreign.as_bytes(), Some(7));
+    }
+
+    #[test]
+    fn setup_channel_rejects_hardened_shutdown_wallet_index() {
+        let root = new_root();
+        let network = root.node().network();
+        let xpub = foreign_xpub(network);
+        root.node().add_allowlist(&[format!("xpub:{}", xpub)]).expect("allowlist");
+        let (foreign, _) = foreign_p2wpkh(network);
+        for (dbid, index) in [(1u64, 1u32 << 31), (2u64, u32::MAX)] {
+            let status = status_from(
+                open_and_setup(&root, dbid, foreign.as_bytes(), Some(index))
+                    .expect_err("hardened index rejected"),
+            );
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                format!("hardened local_shutdown_wallet_index: {}", index)
+            );
+        }
+    }
+
+    #[test]
+    fn setup_channel_accepts_allowlisted_shutdown_script() {
+        let root = new_root();
+        let (script, address) = foreign_p2wpkh(root.node().network());
+        root.node().add_allowlist(&[address]).expect("allowlist");
+        assert_setup_ok(open_and_setup(&root, 1, script.as_bytes(), None));
+        assert_setup_ok(open_and_setup(&root, 2, script.as_bytes(), Some(7)));
+    }
+
+    #[test]
+    fn setup_channel_uses_wallet_index_for_xpub_allowlist() {
+        let root = new_root();
+        let network = root.node().network();
+        let xpub = foreign_xpub(network);
+        root.node().add_allowlist(&[format!("xpub:{}", xpub)]).expect("allowlist");
+        let script = xpub_child_p2wpkh(&xpub, 5, network);
+        assert_setup_ok(open_and_setup(&root, 1, script.as_bytes(), Some(5)));
+        assert_shutdown_script_rejected(&root, 2, script.as_bytes(), None);
+        assert_shutdown_script_rejected(&root, 3, script.as_bytes(), Some(6));
+    }
+
+    #[test]
+    fn setup_channel_accepts_absent_shutdown_script() {
+        let root = new_root();
+        for (dbid, index) in [(1u64, None), (2u64, Some(7)), (3u64, Some(1u32 << 31))] {
+            assert_setup_ok(open_and_setup(&root, dbid, &[], index));
+        }
     }
 }
