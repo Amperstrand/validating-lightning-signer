@@ -1,17 +1,25 @@
 language: en-US
 tone_instructions: ''
-early_access: true
+early_access: false
 enable_free_tier: true
 reviews:
-  profile: chill
+  profile: quiet
   request_changes_workflow: false
-  high_level_summary: true
+  high_level_summary: false
   high_level_summary_placeholder: '@coderabbitai summary'
   auto_title_placeholder: '@coderabbitai'
   review_status: false
   poem: false
-  collapse_walkthrough: false
-  sequence_diagrams: true
+  collapse_walkthrough: true
+  changed_files_summary: true
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+  enable_prompt_for_ai_agents: false
   path_filters:
     - '!dist/**'
     - '!**/*.app'
@@ -19,7 +27,6 @@ reviews:
     - '!**/*.bz2'
     - '!**/*.class'
     - '!**/*.db'
-    - '!**/*.csv'
     - '!**/*.tsv'
     - '!**/*.dat'
     - '!**/*.dll'
@@ -83,18 +90,11 @@ reviews:
     - '!**/*.exe'
     - '!**/*.pb.go'
     - '!**/*.pb.gw.go'
-    - '!**/*.lock'
     - '!**/*.ttf'
-    - '!**/*.yaml'
-    - '!**/*.yml'
     - '!**/*.xml'
-    - '!**/*.cfg'
-    - '!**/*.toml'
-    - '!**/*.ini'
     - '!**/*.mod'
     - '!**/*.sum'
     - '!**/*.work'
-    - '!**/*.json'
     - '!**/*.mmd'
     - '!**/*.svg'
     - '!**/*.jpeg'
@@ -121,16 +121,44 @@ reviews:
     - '!**/*.min.js.css'
     - '!**/*.tfstate'
     - '!**/*.tfstate.backup'
-    - ''
+    - '**/*.lock'
+    - '**/*.csv'
   path_instructions:
-    - path: ' vls-signer-stm32/**/*'
+    - path: 'vls-signer-stm32/**/*'
       instructions: >-
         only comment about critical bugs, since the `vls-signer-stm32` directory
         is just a demo application
+    - path: '**/*.rs'
+      instructions: |
+        Prioritize concrete correctness, security, and
+        reliability issues.
+
+        Pay particular attention to:
+        - Signing policy bypasses and regressions
+        - Invalid Lightning channel state transitions
+        - Commitment and revocation handling
+        - HTLC accounting and unresolved funds
+        - Private key handling and cryptographic misuse
+        - Persistent state, recovery, and reorganization safety
+        - Concurrency bugs and unintended panics
+
+        Treat the Lightning node as potentially compromised.
+
+        Report findings only when a plausible, reachable
+        failure scenario and its consequence are identified.
+
+        Avoid formatting, naming, minor refactoring,
+        speculative optimizations, and redundant comments.
+
+        Check existing MR discussions before reporting
+        issues already identified by human reviewers.
   abort_on_close: true
+  pre_merge_checks:
+    docstrings:
+      mode: 'off'
   auto_review:
-    enabled: false
-    auto_incremental_review: true
+    enabled: true
+    auto_incremental_review: false
     ignore_title_keywords: []
     labels: []
     drafts: false
@@ -142,9 +170,6 @@ reviews:
       enabled: true
     markdownlint:
       enabled: true
-    github-checks:
-      enabled: true
-      timeout_ms: 90000
     languagetool:
       enabled: true
       enabled_only: false
