@@ -81,7 +81,9 @@ pub async fn main() {
         };
         let (root_handler, _muts) = make_handler(&datadir, &args);
         let node = root_handler.node().clone();
-        node.set_allowlist(&[address.to_string()]).expect("add destination to allowlist");
+        // in memory only, so recovery (including --dry-run) leaves the stored allowlist alone
+        node.unsafe_nonpersisting_replace_allowlist(&[address.to_string()])
+            .expect("add destination to allowlist");
         let keys = DirectRecoveryKeys { node };
         if let Some(max_index) = args.recover_l1_range {
             recover_l1(
