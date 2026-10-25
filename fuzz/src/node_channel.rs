@@ -283,6 +283,12 @@ impl NodeChannelFuzz {
                 )));
             }
         }
+        // Each ready slot gets its own `ChannelFuzz`, and each starts `hash_counter` at zero, so
+        // the Nth HTLC on different slots reuses the same `payment_hash`. The node tracks invoices
+        // and routed payments by `payment_hash` across all channels, so identical offered HTLCs on
+        // two channels aggregate against a single authorization and can be rejected by
+        // `policy-routing-balanced`. That is expected policy behavior (see the
+        // `same_hash_two_channels` seed), surfaced as `ExpectedPolicyError`, not a crash.
         let session = ChannelFuzz::from_ready(
             Arc::clone(&self.node),
             id0,
@@ -724,6 +730,42 @@ pub fn enforcing_node_channel_seeds() -> Vec<(&'static str, Vec<LifecycleAction>
             ],
         ),
         (
+            "same_hash_two_channels",
+            vec![
+                LifecycleAction::NewChannel { dbid: 1, peer_a: false },
+                LifecycleAction::Setup { index: 0, kind: SetupKind::Good, use_permanent_id: false },
+                LifecycleAction::NewChannel { dbid: 2, peer_a: false },
+                LifecycleAction::Setup { index: 1, kind: SetupKind::Good, use_permanent_id: false },
+                // Channel 0: add the first offered keysend (payment hash #1) and drive it through
+                // a full cycle. The final Revoke applies it, so the node records 2_000 sat of
+                // outgoing for hash #1 against channel 0 (`apply_payments` runs on revoke, not on
+                // validate).
+                LifecycleAction::Commitment { index: 0, action: Action::ValidateHolder() },
+                LifecycleAction::Commitment { index: 0, action: Action::Revoke },
+                LifecycleAction::Commitment {
+                    index: 0,
+                    action: Action::AddHtlc { cltv_expiry: 20, is_offered: true },
+                },
+                LifecycleAction::Commitment { index: 0, action: Action::ValidateHolder() },
+                LifecycleAction::Commitment { index: 0, action: Action::SignCounterparty() },
+                LifecycleAction::Commitment {
+                    index: 0,
+                    action: Action::ValidateCounterpartyRevocation(),
+                },
+                LifecycleAction::Commitment { index: 0, action: Action::Revoke },
+                // Channel 1: its own `hash_counter` also starts at zero, so this offered keysend
+                // reuses payment hash #1. Validating it now aggregates 2_000 (ch0) + 2_000 (ch1)
+                // = 4_000 sat of outgoing against the single 2_000 sat keysend and is rejected.
+                LifecycleAction::Commitment { index: 1, action: Action::ValidateHolder() },
+                LifecycleAction::Commitment { index: 1, action: Action::Revoke },
+                LifecycleAction::Commitment {
+                    index: 1,
+                    action: Action::AddHtlc { cltv_expiry: 20, is_offered: true },
+                },
+                LifecycleAction::Commitment { index: 1, action: Action::ValidateHolder() },
+            ],
+        ),
+        (
             "forget_stub",
             vec![
                 LifecycleAction::NewChannel { dbid: 1, peer_a: false },
@@ -907,6 +949,50 @@ mod tests {
             assert_eq!(owner, slot.id0);
         }
         assert_ne!(fuzz.slots[0].permanent_id, fuzz.slots[1].permanent_id);
+    }
+
+    #[test]
+    fn test_same_payment_hash_across_channels_is_expected_policy_error() {
+        // Each per-channel `ChannelFuzz` restarts `hash_counter`, so the first offered keysend on
+        // two channels reuses payment hash #1. VLS keys invoices and routed payments by
+        // `payment_hash` node-wide: once channel 0's HTLC is applied (on revoke), validating
+        // channel 1's same-hash HTLC aggregates 2_000 + 2_000 = 4_000 sat of outgoing against the
+        // single 2_000 sat keysend, so `policy-routing-balanced` rejects it. This is expected
+        // policy behavior, not a signer bug, so the run stops with `ExpectedPolicyError`.
+        let (fuzz, result) = seed_outcome("same_hash_two_channels");
+        assert_eq!(result, RunOutcome::ExpectedPolicyError);
+        // The rejection is on the second channel's validate; both slots stay ready with the
+        // first channel's HTLC still applied to the node's payment state.
+        assert!(fuzz.is_ready(0));
+        assert!(fuzz.is_ready(1));
+    }
+
+    #[test]
+    fn test_same_payment_hash_collision_surfaces_routing_balance_error() {
+        // The fuzz target maps `ExpectedPolicyError` to a silent no-crash, so replaying the
+        // `same_hash_two_channels` seed under libFuzzer shows a reviewer nothing. This test drives
+        // the same actions but captures the underlying `Status`, so the exact rejection the crash
+        // oracle classifies as expected is visible: `validate_payments` aggregates the two
+        // same-hash offered HTLCs node-wide (4_000 sat) against the single 2_000 sat keysend and
+        // reports the payment as unbalanced.
+        let actions = enforcing_node_channel_seeds()
+            .into_iter()
+            .find(|(seed, _)| *seed == "same_hash_two_channels")
+            .expect("same_hash_two_channels seed exists")
+            .1;
+        let mut fuzz = NodeChannelFuzz::new();
+        let mut terminal = None;
+        for action in actions {
+            if let Err(status) = fuzz.apply_action(action) {
+                terminal = Some(status);
+                break;
+            }
+        }
+        let status =
+            terminal.expect("cross-channel payment-hash reuse must produce a policy error");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(status.message().contains("policy failure:"), "{status}");
+        assert!(status.message().contains("unbalanced payments"), "{status}");
     }
 
     #[test]
