@@ -2722,7 +2722,10 @@ impl Node {
         Ok(())
     }
 
-    /// Replace the node's allowlist with the provided allowlist.
+    /// Replace the node's allowlist with the provided allowlist, and persist it.
+    ///
+    /// For an in-memory-only replacement, see
+    /// [`Node::unsafe_nonpersisting_replace_allowlist`].
     pub fn set_allowlist(&self, list: &[String]) -> Result<(), Status> {
         let state = self.replace_allowlist(list)?;
         self.update_allowlist(&state)?;
