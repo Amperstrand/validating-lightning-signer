@@ -41,6 +41,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "node_channel_enforcing"
+path = "fuzz_targets/node_channel_enforcing.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "channel-afl"
 path = "fuzz_targets/channel-afl.rs"
 test = false
