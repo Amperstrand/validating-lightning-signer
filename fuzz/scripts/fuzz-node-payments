@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+export RUSTFLAGS="-Zallow-features=proc_macro_span --cfg=fuzzing"
+cargo +nightly run --bin gen_corpus
+cargo +nightly fuzz run -j 16 -s none node_payments_enforcing -- -timeout=10
