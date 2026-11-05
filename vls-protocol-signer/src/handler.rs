@@ -2027,6 +2027,42 @@ mod tests {
     }
 
     #[test]
+    fn ping_accepts_non_utf8_message() {
+        let harness = SignerTestHarnessBuilder::new().with_network(Network::Regtest).build();
+        let handler = harness.root_handler();
+
+        let reply = handler
+            .handle(Message::Ping(msgs::Ping { id: 1, message: WireString(vec![0xff, 0xfe]) }))
+            .expect("ping reply");
+        assert!(reply.as_any().downcast_ref::<msgs::Pong>().is_some());
+    }
+
+    #[test]
+    fn ecdh_rejects_invalid_point() {
+        let harness = SignerTestHarnessBuilder::new().with_network(Network::Regtest).build();
+        let handler = harness.root_handler();
+
+        let err = handler
+            .handle(Message::Ecdh(msgs::Ecdh { point: PubKey([0u8; 33]) }))
+            .expect_err("invalid point must be rejected");
+        assert_eq!(status_from(err).code(), Code::InvalidArgument);
+    }
+
+    #[test]
+    fn sign_invoice_rejects_non_base32_data() {
+        let harness = SignerTestHarnessBuilder::new().with_network(Network::Regtest).build();
+        let handler = harness.root_handler();
+
+        let err = handler
+            .handle(Message::SignInvoice(msgs::SignInvoice {
+                u5bytes: Octets(vec![40]),
+                hrp: Octets(b"lnbcrt".to_vec()),
+            }))
+            .expect_err("non base32 data must be rejected");
+        assert_eq!(status_from(err).code(), Code::InvalidArgument);
+    }
+
+    #[test]
     #[cfg(feature = "std")]
     fn get_secure_random_bytes_returns_reply() {
         let harness = SignerTestHarnessBuilder::new().build();
