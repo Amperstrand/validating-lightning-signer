@@ -537,7 +537,7 @@ impl InitHandler {
     fn do_handle(&mut self, msg: Message) -> Result<(bool, Option<Box<dyn SerBolt>>)> {
         match msg {
             Message::Ping(p) => {
-                info!("got ping with {} {}", p.id, String::from_utf8(p.message.0).unwrap());
+                info!("got ping with {} {}", p.id, String::from_utf8_lossy(&p.message.0));
                 let reply =
                     msgs::Pong { id: p.id, message: WireString("pong".as_bytes().to_vec()) };
                 Ok((false, Some(Box::new(reply))))
@@ -702,7 +702,7 @@ impl Handler for RootHandler {
     fn do_handle(&self, msg: Message) -> Result<Box<dyn SerBolt>> {
         match msg {
             Message::Ping(p) => {
-                info!("got ping with {} {}", p.id, String::from_utf8(p.message.0).unwrap());
+                info!("got ping with {} {}", p.id, String::from_utf8_lossy(&p.message.0));
                 let reply =
                     msgs::Pong { id: p.id, message: WireString("pong".as_bytes().to_vec()) };
                 Ok(Box::new(reply))
@@ -761,12 +761,8 @@ impl Handler for RootHandler {
                 Ok(Box::new(msgs::SignMessageReply { signature: RecoverableSignature(sig_slice) }))
             }
             Message::Ecdh(m) => {
-                let pubkey = match PublicKey::from_slice(&m.point.0) {
-                    Ok(k) => k,
-                    Err(_) => {
-                        return Err(Error::Signing(Status::invalid_argument("malformed pubkey")))
-                    }
-                };
+                let pubkey = PublicKey::from_slice(&m.point.0)
+                    .map_err(|e| Status::invalid_argument(format!("bad ecdh point: {}", e)))?;
                 let secret = self.node.ecdh(&pubkey).as_slice().try_into().unwrap();
                 Ok(Box::new(msgs::EcdhReply { secret: Secret(secret) }))
             }
@@ -809,12 +805,14 @@ impl Handler for RootHandler {
                 Ok(Box::new(msgs::SignWithdrawalReply { psbt: WithSize(streamed.psbt) }))
             }
             Message::SignInvoice(m) => {
-                let hrp = String::from_utf8(m.hrp.to_vec()).expect("hrp");
-                let data: Vec<_> = m
+                let hrp = String::from_utf8(m.hrp.to_vec())
+                    .map_err(|e| Status::invalid_argument(format!("bad hrp: {}", e)))?;
+                let data = m
                     .u5bytes
                     .iter()
-                    .map(|b| Fe32::try_from(*b).expect("invoice not base32"))
-                    .collect();
+                    .map(|b| Fe32::try_from(*b))
+                    .collect::<core::result::Result<Vec<_>, _>>()
+                    .map_err(|e| Status::invalid_argument(format!("invoice not base32: {}", e)))?;
                 let raw_invoice = RawBolt11Invoice::from_raw(&hrp, &data)
                     .map_err(|e| Status::invalid_argument(format!("parse error: {}", e)))?;
                 let sig = self.node.sign_bolt11_invoice(raw_invoice)?;
@@ -1294,12 +1292,8 @@ impl Handler for ChannelHandler {
             }
             Message::Ecdh(m) => {
                 // TODO DRY with root handler
-                let pubkey = match PublicKey::from_slice(&m.point.0) {
-                    Ok(k) => k,
-                    Err(_) => {
-                        return Err(Error::Signing(Status::invalid_argument("malformed pubkey")))
-                    }
-                };
+                let pubkey = PublicKey::from_slice(&m.point.0)
+                    .map_err(|e| Status::invalid_argument(format!("bad ecdh point: {}", e)))?;
                 let secret = self.node.ecdh(&pubkey).as_slice().try_into().unwrap();
                 Ok(Box::new(msgs::EcdhReply { secret: Secret(secret) }))
             }
