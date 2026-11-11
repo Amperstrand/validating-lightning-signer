@@ -1,0 +1,5 @@
+# Keep local build output out of the scanner image context.
+# .git stays: vls-util/build.rs records `git describe`.
+**/target
+**/.lightning-signer
+signer.kv
