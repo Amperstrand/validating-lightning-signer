@@ -295,11 +295,45 @@ impl RoutedPayment {
     /// Returns Some((incoming_min, outgoing_max)) if both bounds exist (routed payment)
     /// Returns None if either bound is missing (terminal or originating payment)
     pub fn get_cltv_bounds(&self) -> Option<(u32, u32)> {
-        match (self.incoming_cltv_min, self.outgoing_cltv_max) {
-            (Some(inc), Some(out)) => Some((inc, out)),
-            _ => None,
-        }
+        self.updated_cltv_bounds(None, None)
     }
+
+    /// The CLTV bounds if HTLCs with these CLTVs were also applied,
+    /// see [RoutedPayment::get_cltv_bounds]
+    pub fn updated_cltv_bounds(
+        &self,
+        incoming_cltv: Option<u32>,
+        outgoing_cltv: Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let incoming_min = match (self.incoming_cltv_min, incoming_cltv) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let outgoing_max = match (self.outgoing_cltv_max, outgoing_cltv) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        incoming_min.zip(outgoing_max)
+    }
+}
+
+/// The lowest incoming and highest outgoing CLTV expiry of the HTLCs for a payment hash in a
+/// commitment
+fn htlc_cltvs_for_hash(info: &CommitmentInfo2, hash: &PaymentHash) -> (Option<u32>, Option<u32>) {
+    // For counterparty commitment: offered=incoming (counterparty offers to us),
+    //                              received=outgoing (counterparty receives from us)
+    // For holder commitment: offered=outgoing (we offer to counterparty),
+    //                        received=incoming (we receive from counterparty)
+    let (incoming_htlcs, outgoing_htlcs) = if info.is_counterparty_broadcaster {
+        (&info.offered_htlcs, &info.received_htlcs)
+    } else {
+        (&info.received_htlcs, &info.offered_htlcs)
+    };
+    let incoming_cltv =
+        incoming_htlcs.iter().filter(|h| h.payment_hash == *hash).map(|h| h.cltv_expiry).min();
+    let outgoing_cltv =
+        outgoing_htlcs.iter().filter(|h| h.payment_hash == *hash).map(|h| h.cltv_expiry).max();
+    (incoming_cltv, outgoing_cltv)
 }
 
 /// Enforcement state for a node
@@ -486,6 +520,7 @@ impl NodeState {
             outgoing_payment_summary,
             balance_delta,
             validator.clone(),
+            None,
         )?;
         self.apply_payments(
             channel_id,
@@ -505,6 +540,9 @@ impl NodeState {
     /// `policy.require_invoices` is false.
     ///
     /// The amounts are in satoshi.
+    ///
+    /// `commit_info` is the commitment being validated.  Its HTLCs are included in the CLTV
+    /// delta check, so the commitment that introduces a bad delta is the one rejected.
     pub fn validate_payments(
         &self,
         channel_id: &ChannelId,
@@ -512,6 +550,7 @@ impl NodeState {
         outgoing_payment_summary: &Map<PaymentHash, u64>,
         balance_delta: &BalanceDelta,
         validator: Arc<dyn Validator>,
+        commit_info: Option<&CommitmentInfo2>,
     ) -> Result<(), ValidationError> {
         let mut debug_on_return = scoped_debug_return!(self);
         debug!(
@@ -536,11 +575,16 @@ impl NodeState {
             let outgoing_for_chan_sat =
                 outgoing_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
             let payment = self.payments.get(&hash);
+            let (incoming_cltv, outgoing_cltv) =
+                commit_info.map_or((None, None), |info| htlc_cltvs_for_hash(info, &hash));
+            let cltv_bounds = match payment {
+                Some(p) => p.updated_cltv_bounds(incoming_cltv, outgoing_cltv),
+                None => incoming_cltv.zip(outgoing_cltv),
+            };
+            if let Some((incoming_cltv, outgoing_cltv)) = cltv_bounds {
+                validator.validate_payment_cltv(incoming_cltv, outgoing_cltv)?;
+            }
             let (incoming_sat, outgoing_sat) = if let Some(p) = payment {
-                if let Some((incoming_cltv, outgoing_cltv)) = p.get_cltv_bounds() {
-                    validator.validate_payment_cltv(incoming_cltv, outgoing_cltv)?;
-                }
-
                 p.updated_incoming_outgoing(
                     channel_id,
                     incoming_for_chan_sat,
@@ -720,30 +764,8 @@ impl NodeState {
             let outgoing_sat = outgoing_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
             let payment = self.payments.get_mut(&hash).expect("apply_payments preflight should have inserted every PaymentHash from incoming_payment_summary/outgoing_payment_summary in NodeState.payments");
 
-            let (incoming_cltv, outgoing_cltv) = if let Some(info) = commit_info {
-                // For counterparty commitment: offered=incoming (counterparty offers to us),
-                //                              received=outgoing (counterparty receives from us)
-                // For holder commitment: offered=outgoing (we offer to counterparty),
-                //                        received=incoming (we receive from counterparty)
-                let (incoming_htlcs, outgoing_htlcs) = if info.is_counterparty_broadcaster {
-                    (&info.offered_htlcs, &info.received_htlcs)
-                } else {
-                    (&info.received_htlcs, &info.offered_htlcs)
-                };
-                let inc_cltv = incoming_htlcs
-                    .iter()
-                    .filter(|h| h.payment_hash == hash)
-                    .map(|h| h.cltv_expiry)
-                    .min();
-                let out_cltv = outgoing_htlcs
-                    .iter()
-                    .filter(|h| h.payment_hash == hash)
-                    .map(|h| h.cltv_expiry)
-                    .max();
-                (inc_cltv, out_cltv)
-            } else {
-                (None, None)
-            };
+            let (incoming_cltv, outgoing_cltv) =
+                commit_info.map_or((None, None), |info| htlc_cltvs_for_hash(info, &hash));
 
             payment.apply(channel_id, incoming_sat, outgoing_sat, incoming_cltv, outgoing_cltv);
         }
@@ -5693,6 +5715,7 @@ mod tests {
             &vec![(hash1, 0), (hash2, 0), (hash3, 55)].into_iter().collect(),
             &Default::default(),
             validator,
+            None,
         );
 
         assert!(result.is_ok());
@@ -5743,6 +5766,7 @@ mod tests {
             &vec![(hash1, 0), (hash2, 80), (hash3, 55)].into_iter().collect(),
             &Default::default(),
             validator.clone(),
+            None,
         );
 
         assert!(result.is_err());
@@ -5752,6 +5776,69 @@ mod tests {
             err.to_string().contains("CLTV delta 20 is less than minimum 40"),
             "Error should mention delta=20 < minimum=40"
         );
+    }
+
+    // The commitment that introduces a bad CLTV delta must be the one rejected (#590)
+    #[test]
+    fn test_validate_payments_checks_candidate_commitment_cltv() {
+        let (node, _channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let validator = Arc::new(
+            TestSimpleValidatorBuilder::new().cltv_delta(6).node_id(make_test_pubkey(0x42)).build(),
+        );
+        let channel_a = ChannelId::new(&[1; 32]);
+        let channel_b = ChannelId::new(&[2; 32]);
+        let hash = PaymentHash(Sha256Hash::hash(&[1u8; 32]).to_byte_array());
+
+        let mut state = node.get_state();
+        // incoming HTLC on channel A, already applied
+        let mut payment = RoutedPayment::new();
+        payment.apply(&channel_a, 50, 0, Some(100), None);
+        state.payments.insert(hash, payment);
+
+        let incoming = Map::new();
+        let outgoing: Map<PaymentHash, u64> = vec![(hash, 40)].into_iter().collect();
+
+        // counterparty commitment on channel B adds an outgoing HTLC with delta 0
+        let bad = make_counterparty_commit_info_with_htlcs(vec![], vec![make_htlc(hash, 40, 100)]);
+        let result = state.validate_payments(
+            &channel_b,
+            &incoming,
+            &outgoing,
+            &Default::default(),
+            validator.clone(),
+            Some(&bad),
+        );
+        assert_eq!(result.unwrap_err().tag, "policy-routing-cltv-delta");
+
+        // the same HTLC with a sufficient delta passes
+        let good = make_counterparty_commit_info_with_htlcs(vec![], vec![make_htlc(hash, 40, 90)]);
+        assert!(state
+            .validate_payments(
+                &channel_b,
+                &incoming,
+                &outgoing,
+                &Default::default(),
+                validator.clone(),
+                Some(&good),
+            )
+            .is_ok());
+
+        // a payment with no entry yet, whose incoming and outgoing HTLCs arrive in one commitment
+        let new_hash = PaymentHash(Sha256Hash::hash(&[2u8; 32]).to_byte_array());
+        let both = make_commit_info_with_htlcs(
+            vec![make_htlc(new_hash, 40, 98)],
+            vec![make_htlc(new_hash, 50, 100)],
+        );
+        let result = state.validate_payments(
+            &channel_b,
+            &vec![(new_hash, 50)].into_iter().collect(),
+            &vec![(new_hash, 40)].into_iter().collect(),
+            &Default::default(),
+            validator,
+            Some(&both),
+        );
+        assert_eq!(result.unwrap_err().tag, "policy-routing-cltv-delta");
     }
 
     #[test]
@@ -5801,6 +5888,7 @@ mod tests {
             &vec![(orig_hash1, 50)].into_iter().collect(),
             &Default::default(),
             validator.clone(),
+            None,
         );
 
         assert!(result.is_ok());

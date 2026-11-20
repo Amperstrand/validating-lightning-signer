@@ -877,6 +877,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
 
         // Only advance the state if nothing goes wrong. The
@@ -1312,6 +1313,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
 
         if commitment_number == self.enforcement_state.next_holder_commit_num
@@ -3425,6 +3427,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
 
         // Only advance the state if nothing goes wrong. The
@@ -3731,6 +3734,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
         info!("#hang-probe: payments validated");
 
