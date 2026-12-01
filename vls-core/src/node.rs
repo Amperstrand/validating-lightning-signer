@@ -5778,6 +5778,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_routed_payment_updated_cltv_bounds() {
+        let channel_id = ChannelId::new(&[1; 32]);
+
+        // no bounds until both an incoming and an outgoing CLTV are known
+        let empty = RoutedPayment::new();
+        assert_eq!(empty.get_cltv_bounds(), None);
+        assert_eq!(empty.updated_cltv_bounds(Some(100), None), None);
+        assert_eq!(empty.updated_cltv_bounds(None, Some(80)), None);
+        assert_eq!(empty.updated_cltv_bounds(Some(100), Some(80)), Some((100, 80)));
+
+        let mut payment = RoutedPayment::new();
+        payment.apply(&channel_id, 50, 40, Some(100), Some(80));
+        assert_eq!(payment.get_cltv_bounds(), Some((100, 80)));
+
+        // the lowest incoming and the highest outgoing win
+        assert_eq!(payment.updated_cltv_bounds(Some(90), Some(85)), Some((90, 85)));
+        assert_eq!(payment.updated_cltv_bounds(Some(120), Some(70)), Some((100, 80)));
+        assert_eq!(payment.updated_cltv_bounds(None, Some(95)), Some((100, 95)));
+        assert_eq!(payment.updated_cltv_bounds(Some(95), None), Some((95, 80)));
+
+        // the candidate is not stored
+        assert_eq!(payment.get_cltv_bounds(), Some((100, 80)));
+    }
+
     // The commitment that introduces a bad CLTV delta must be the one rejected (#590)
     #[test]
     fn test_validate_payments_checks_candidate_commitment_cltv() {

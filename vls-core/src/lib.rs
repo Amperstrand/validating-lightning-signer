@@ -154,6 +154,8 @@ mod splice_onchain_rails_tests;
 #[cfg(test)]
 mod f5_checked_close_tests;
 #[cfg(test)]
+mod cltv_delta_tests;
+#[cfg(test)]
 mod setup_channel_tests;
 #[cfg(test)]
 mod sign_counterparty_commitment_tests;
