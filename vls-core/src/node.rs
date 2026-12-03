@@ -1855,6 +1855,15 @@ impl Node {
         // Lock order: tracker -> channels (see LOCK ORDERING)
         let blockheight = arc_self.get_tracker().height();
         let mut channels = self.get_channels();
+
+        // Is there an existing channel slot? This comes before the limit
+        // check, because returning an existing slot does not add a channel.
+        let maybe_slot = channels.get(&channel_id);
+        if let Some(slot) = maybe_slot {
+            let slot = slot.lock().unwrap().clone();
+            return Ok((channel_id, Some(slot)));
+        }
+
         let policy = self.policy();
         if channels.len() >= policy.max_channels() {
             // FIXME(3) we don't garbage collect channels
@@ -1863,13 +1872,6 @@ impl Node {
                 channels.len(),
                 policy.max_channels()
             )));
-        }
-
-        // Is there an existing channel slot?
-        let maybe_slot = channels.get(&channel_id);
-        if let Some(slot) = maybe_slot {
-            let slot = slot.lock().unwrap().clone();
-            return Ok((channel_id, Some(slot)));
         }
 
         let channel_value_sat = 0; // Placeholder value, not known yet.
@@ -4149,6 +4151,20 @@ mod tests {
             node.new_channel_with_random_id(&node).expect("new_channel");
         }
         assert!(node.new_channel_with_random_id(&node).is_err());
+    }
+
+    #[test]
+    fn existing_channel_at_max_channels_test() {
+        let node = init_node(TEST_NODE_CONFIG, TEST_SEED[0]);
+        let peer_id = [2u8; 33];
+        let cap = node.policy().max_channels() as u64;
+        for dbid in 1..=cap {
+            node.new_channel(dbid, &peer_id, &node).expect("new_channel");
+        }
+        // a new channel is correctly refused
+        assert!(node.new_channel(cap + 1, &peer_id, &node).is_err());
+        // but asking again for one we already hold must succeed
+        node.new_channel(1, &peer_id, &node).expect("existing channel");
     }
 
     #[test]
