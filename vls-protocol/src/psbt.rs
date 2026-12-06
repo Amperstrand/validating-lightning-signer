@@ -32,8 +32,14 @@ impl Decodable for PsbtWrapper {
     ) -> Result<Self, encode::Error> {
         let mut buffer = Vec::new();
         r.read_to_limit(&mut buffer, u64::MAX)?;
-        let psbt = Psbt::deserialize(&buffer)
+        // `Psbt::deserialize` ignores whatever follows the last output map, and
+        // by now the reader is drained, so `WithSize` can't notice it either.
+        let mut remaining = buffer.as_slice();
+        let psbt = Psbt::deserialize_from_reader(&mut remaining)
             .map_err(|_| encode::Error::ParseFailed("filed to parse the psbt"))?;
+        if !remaining.is_empty() {
+            return Err(encode::Error::ParseFailed("trailing bytes after the psbt"));
+        }
         Ok(Self { inner: psbt })
     }
 }
@@ -181,7 +187,7 @@ mod tests {
     use crate::psbt::PsbtWrapper;
 
     use super::StreamedPSBT;
-    use bitcoin::consensus::{deserialize, encode::serialize_hex};
+    use bitcoin::consensus::{deserialize, encode::serialize_hex, serialize};
     use bitcoin::hashes::hex::FromHex;
     use bitcoin::psbt::{Input, Output, Psbt};
     use bitcoin::*;
@@ -282,6 +288,21 @@ mod tests {
         });
         let serialized = serialize_hex(&PsbtWrapper { inner: unserialized.clone() });
         assert!(hex_streamed!(&serialized).is_err());
+    }
+
+    // The decoder must consume the whole field. `Psbt::deserialize` stops after the last
+    // output map, so bytes after it were silently dropped and `WithSize` never saw them.
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let psbt = make_psbt(make_input_tx());
+        let mut bytes = serialize(&PsbtWrapper { inner: psbt });
+
+        assert!(deserialize::<PsbtWrapper>(&bytes).is_ok());
+        assert!(deserialize::<StreamedPSBT>(&bytes).is_ok());
+
+        bytes.extend_from_slice(&[0xaa; 64]);
+        assert!(deserialize::<PsbtWrapper>(&bytes).is_err());
+        assert!(deserialize::<StreamedPSBT>(&bytes).is_err());
     }
 
     fn make_psbt(input_tx: Transaction) -> Psbt {
