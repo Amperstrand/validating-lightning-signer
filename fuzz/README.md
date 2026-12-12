@@ -59,7 +59,8 @@ capacity to four, and limits authorization velocity to 80,000 sat per hour. The 
 installed when constructing the node so the velocity controller uses these limits too.
 
 Actions independently register keysends/BOLT-11/BOLT-12 invoices, issue invoices, query
-authorizations, edit draft HTLCs, advance either commitment view, reveal preimages, fail or
+authorizations, edit draft HTLCs, validate holder commitments, revoke previous holder
+commitments separately, sign counterparty commitments, reveal preimages, fail or
 settle HTLCs, advance time, and trigger heartbeat cleanup. Amount and CLTV selectors exercise
 fee, sub-satoshi authorization and routing boundaries; time selectors reach expiry, five-minute velocity buckets,
 hourly recovery and the invoice pruning grace period. At most eight HTLCs per direction per
@@ -86,8 +87,10 @@ The model respects current API behavior: repeated keysends keep the original amo
 capacity is checked before duplicate lookup; BOLT-11 issuance does not perform the BOLT-12
 validity checks; issued invoices can use an internal fulfillment marker instead of a real
 preimage. It also recognizes the existing `TODO(331)` workaround for temporary imbalance in
-uninvoiced routed payments and skips revealing a preimage when `TODO(519)` would panic
-on an unbalanced routed payment (`excess + incoming < outgoing`). CLTV extrema are
+uninvoiced routed payments, skips revealing a preimage when `TODO(519)` would panic
+on an unbalanced routed payment (`excess + incoming < outgoing`), and skips a deferred holder
+revocation when `TODO(598)` would underflow `excess_amount` in `apply_payments` (since
+`revoke_previous_holder_commitment` does not re-run `validate_payments`). CLTV extrema are
 accumulated and checked on subsequent validation.
 These are documented behaviors, not claims that every intended security property is enforced.
 

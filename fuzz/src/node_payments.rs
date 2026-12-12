@@ -44,7 +44,7 @@ const CLTV_DELTA: u32 = 6;
 const AMOUNTS_SAT: [u64; 7] = [0, 2_000, 10_000, 20_000, 22_000, 22_001, 40_000];
 const CLTVS: [u32; 6] = [100, 105, 106, 107, 120, 140];
 const TIME_STEPS: [u64; 10] = [0, 1, 59, 60, 61, 299, 300, 3600, 86_400, 90_000];
-const VARIANTS: u64 = 10;
+const VARIANTS: u64 = 11;
 
 /// Byte fields select bounded fixture pools by modulo, so mutations retain useful structure.
 /// kind: 0=keysend, 1=BOLT11, 2=BOLT12. Amounts select AMOUNTS_SAT; authorization
@@ -97,6 +97,10 @@ pub enum PaymentAction {
     Heartbeat,
     /// Try a holder balance loss larger than all accumulated excess. Must reject atomically.
     BadBalance {
+        channel: u8,
+    },
+    /// Revoke the previous holder commitment after a deferred holder validation.
+    RevokeHolder {
         channel: u8,
     },
 }
@@ -182,6 +186,7 @@ struct Session {
     id: ChannelId,
     draft: View,
     holder: View,
+    pending_holder: Option<View>,
     counterparty: View,
     hn: u64,
     cn: u64,
@@ -295,6 +300,7 @@ impl NodePaymentsFuzz {
                 id,
                 draft: View::initial(),
                 holder: View::initial(),
+                pending_holder: None,
                 counterparty: View::initial(),
                 hn: 0,
                 cn: 0,
@@ -303,6 +309,7 @@ impl NodePaymentsFuzz {
             // even though the actual commitment deducts a fee from the funder's output.
             fuzz.sign_counterparty(c, &View::initial()).expect("initial counterparty commitment");
             fuzz.validate_holder(c, &View::initial()).expect("initial holder commitment");
+            fuzz.revoke_holder_raw(c).expect("initial holder revocation");
         }
         fuzz.check_model();
         fuzz
@@ -402,6 +409,9 @@ impl NodePaymentsFuzz {
                         }
                     }
                 }
+            }
+            PaymentAction::RevokeHolder { channel } => {
+                return self.revoke_holder(cid(channel));
             }
         }
         Ok(false)
@@ -602,7 +612,11 @@ impl NodePaymentsFuzz {
                 &sig,
                 &sigs,
             )
-        })?;
+        })
+    }
+
+    fn revoke_holder_raw(&mut self, c: usize) -> Result<(), Status> {
+        let s = &self.sessions[c];
         self.node
             .with_channel(&s.id, |chan| chan.revoke_previous_holder_commitment(s.hn).map(|_| ()))?;
         self.sessions[c].hn += 1;
@@ -635,9 +649,12 @@ impl NodePaymentsFuzz {
         Ok(())
     }
 
-    /// Return true on a predicted policy rejection. No success is accepted just because the
-    /// request was exploratory: the bounded ledger predicts payment and balance policy.
-    fn commit(&mut self, c: usize, holder: bool, candidate: View) -> Result<bool, Status> {
+    fn predict_commit(
+        &self,
+        c: usize,
+        holder: bool,
+        candidate: &View,
+    ) -> ([bool; PAYMENTS], [(u64, u64); PAYMENTS], Option<u64>, bool) {
         let s = &self.sessions[c];
         let mut relevant = [false; PAYMENTS];
         let mut flows = [(0, 0); PAYMENTS];
@@ -697,30 +714,19 @@ impl NodePaymentsFuzz {
                 reject = true;
             }
         }
-        let before = reject.then(|| self.snapshot());
-        let result = if holder {
-            self.validate_holder(c, &candidate)
-        } else {
-            self.sign_counterparty(c, &candidate)
-        };
-        if reject {
-            match result {
-                Err(status) if is_expected_policy_status(&status) => {
-                    assert_eq!(
-                        self.snapshot(),
-                        before.unwrap(),
-                        "rejected commitment changed signer state"
-                    );
-                    return Ok(true);
-                }
-                other =>
-                    return Err(Status::internal(format!(
-                        "invalid payment commitment expected policy error, got {other:?}"
-                    ))),
-            }
-        }
-        result.map_err(|s| Status::internal(format!("ledger-valid commitment rejected: {s:?}")))?;
-        self.model.excess = next_excess.expect("predicted valid excess balance");
+        (relevant, flows, next_excess, reject)
+    }
+
+    fn apply_model_commit(
+        &mut self,
+        c: usize,
+        holder: bool,
+        candidate: View,
+        relevant: [bool; PAYMENTS],
+        flows: [(u64, u64); PAYMENTS],
+        next_excess: u64,
+    ) {
+        self.model.excess = next_excess;
         for p in 0..PAYMENTS {
             if !relevant[p] {
                 continue;
@@ -764,6 +770,83 @@ impl NodePaymentsFuzz {
         } else {
             self.sessions[c].counterparty = candidate;
         }
+    }
+
+    /// Return true on a predicted policy rejection. No success is accepted just because the
+    /// request was exploratory: the bounded ledger predicts payment and balance policy.
+    /// Holder commits validate and stage `next_holder_commit_info` without revoking;
+    /// `RevokeHolder` later applies the staged commitment to `NodeState`.
+    fn commit(&mut self, c: usize, holder: bool, candidate: View) -> Result<bool, Status> {
+        let (relevant, flows, next_excess, reject) = self.predict_commit(c, holder, &candidate);
+        let before = reject.then(|| self.snapshot());
+        let result = if holder {
+            self.validate_holder(c, &candidate)
+        } else {
+            self.sign_counterparty(c, &candidate)
+        };
+        if reject {
+            match result {
+                Err(status) if is_expected_policy_status(&status) => {
+                    assert_eq!(
+                        self.snapshot(),
+                        before.unwrap(),
+                        "rejected commitment changed signer state"
+                    );
+                    return Ok(true);
+                }
+                other =>
+                    return Err(Status::internal(format!(
+                        "invalid payment commitment expected policy error, got {other:?}"
+                    ))),
+            }
+        }
+        result.map_err(|s| Status::internal(format!("ledger-valid commitment rejected: {s:?}")))?;
+        if holder {
+            self.sessions[c].pending_holder = Some(candidate);
+        } else {
+            self.apply_model_commit(
+                c,
+                false,
+                candidate,
+                relevant,
+                flows,
+                next_excess.expect("predicted valid excess balance"),
+            );
+        }
+        Ok(false)
+    }
+
+    fn revoke_holder(&mut self, c: usize) -> Result<bool, Status> {
+        let Some(pending) = self.sessions[c].pending_holder.clone() else {
+            let before = self.snapshot();
+            let result = self.revoke_holder_raw(c);
+            return match result {
+                Err(status) if is_expected_policy_status(&status) => {
+                    assert_eq!(
+                        self.snapshot(),
+                        before,
+                        "rejected holder revocation changed signer state"
+                    );
+                    Ok(true)
+                }
+                other => Err(Status::internal(format!(
+                    "holder revocation without pending validation expected policy error, got {other:?}"
+                ))),
+            };
+        };
+        // TODO(598): Recompute payment deltas against current NodeState and counterparty view:
+        // revoke_previous_holder_commitment calls apply_payments without re-running
+        // validate_payments. Skip revoking if intervening actions (e.g. another channel's
+        // revocation, counterparty commit, or preimage reveal) would underflow excess_amount
+        // and panic in NodeState::apply_payments, so fuzzing can continue exploring deeper states.
+        let (relevant, flows, next_excess, _reject) = self.predict_commit(c, true, &pending);
+        let Some(next_excess) = next_excess else {
+            return Ok(false);
+        };
+        self.revoke_holder_raw(c)
+            .map_err(|s| Status::internal(format!("pending holder revocation rejected: {s:?}")))?;
+        self.sessions[c].pending_holder = None;
+        self.apply_model_commit(c, true, pending, relevant, flows, next_excess);
         Ok(false)
     }
 
@@ -929,6 +1012,13 @@ impl NodePaymentsFuzz {
                         Some(session.holder.info(true))
                     );
                     assert_eq!(
+                        chan.enforcement_state
+                            .next_holder_commit_info
+                            .as_ref()
+                            .map(|(info, _)| info),
+                        session.pending_holder.as_ref().map(|v| v.info(true)).as_ref()
+                    );
+                    assert_eq!(
                         chan.enforcement_state.current_counterparty_commit_info,
                         Some(session.counterparty.info(false))
                     );
@@ -999,6 +1089,7 @@ pub fn encode_payment_actions(actions: &[PaymentAction]) -> Vec<u8> {
             PaymentAction::AdvanceTime(step) => (7, vec![step]),
             PaymentAction::Heartbeat => (8, vec![]),
             PaymentAction::BadBalance { channel } => (9, vec![channel]),
+            PaymentAction::RevokeHolder { channel } => (10, vec![channel]),
         };
         push_variant(&mut bytes, variant, VARIANTS);
         bytes.extend(fields);
@@ -1011,7 +1102,13 @@ pub fn enforcing_node_payment_seeds() -> Vec<(&'static str, Vec<PaymentAction>)>
     use PaymentAction::*;
     let auth = |p, kind, a| Authorize { payment: p, kind, amount: a, variant: 0, validity: 0 };
     let add = |c, p, offered, a, cltv| AddHtlc { channel: c, payment: p, offered, amount: a, cltv };
-    let both = |c| vec![Commit { channel: c, holder: true }, Commit { channel: c, holder: false }];
+    let both = |c| {
+        vec![
+            Commit { channel: c, holder: true },
+            RevokeHolder { channel: c },
+            Commit { channel: c, holder: false },
+        ]
+    };
     let mut seeds = vec![
         ("empty", vec![]),
         (
@@ -1210,6 +1307,7 @@ pub fn enforcing_node_payment_seeds() -> Vec<(&'static str, Vec<PaymentAction>)>
         RemoveHtlc { channel: 0, index: 0, offered: true, settle: false },
         Commit { channel: 0, holder: false },
         Commit { channel: 0, holder: true },
+        RevokeHolder { channel: 0 },
     ]);
     seeds.push(("concurrent_success_failure", concurrent));
     seeds.push((
@@ -1229,10 +1327,39 @@ pub fn enforcing_node_payment_seeds() -> Vec<(&'static str, Vec<PaymentAction>)>
             auth(2, 2, 10),
             add(0, 0, true, 3, 0),
             Commit { channel: 0, holder: true },
+            RevokeHolder { channel: 0 },
             Commit { channel: 0, holder: false },
         ],
     ));
     seeds.push(("prune_pending", pending));
+    seeds.push((
+        "interleaved_holder_validate_revoke",
+        vec![
+            auth(0, 0, 3),
+            auth(1, 0, 3),
+            add(0, 0, true, 3, 0),
+            add(1, 1, true, 3, 0),
+            Commit { channel: 0, holder: true },
+            Commit { channel: 1, holder: true },
+            RevokeHolder { channel: 0 },
+            RevokeHolder { channel: 1 },
+            Commit { channel: 0, holder: false },
+            Commit { channel: 1, holder: false },
+        ],
+    ));
+    seeds.push(("revoke_without_validate", vec![RevokeHolder { channel: 0 }]));
+    seeds.push((
+        "revalidate_holder_before_revoke",
+        vec![
+            auth(0, 0, 3),
+            add(0, 0, true, 2, 0),
+            Commit { channel: 0, holder: true },
+            add(0, 0, true, 2, 0),
+            Commit { channel: 0, holder: true },
+            RevokeHolder { channel: 0 },
+            Commit { channel: 0, holder: false },
+        ],
+    ));
     seeds
 }
 
@@ -1251,6 +1378,7 @@ mod tests {
                 | "multipart_overpay"
                 | "cltv_insufficient"
                 | "cltv_inverted"
+                | "revoke_without_validate"
         )
     }
 
@@ -1334,6 +1462,9 @@ mod tests {
             assert!(!h.apply(PaymentAction::Commit { channel: 0, holder: true }).unwrap());
             h.check_model();
             assert!(!h.model.issued[0].as_ref().unwrap().fulfilled);
+            assert!(!h.apply(PaymentAction::RevokeHolder { channel: 0 }).unwrap());
+            h.check_model();
+            assert!(!h.model.issued[0].as_ref().unwrap().fulfilled);
             assert!(!h.apply(PaymentAction::Commit { channel: 0, holder: false }).unwrap());
             h.check_model();
             assert!(h.model.issued[0].as_ref().unwrap().fulfilled);
@@ -1350,7 +1481,7 @@ mod tests {
             .unwrap()
             .1;
         // Stop after time advance + first heartbeat, before preimage or settlement.
-        assert_eq!(h.run_enforcing(actions[..6].to_vec()), RunOutcome::Completed);
+        assert_eq!(h.run_enforcing(actions[..7].to_vec()), RunOutcome::Completed);
         assert!(h.model.auth[0].is_some());
         assert_eq!(h.model.payments[0].as_ref().unwrap().outgoing[0], 20_000);
     }
@@ -1366,6 +1497,7 @@ mod tests {
                 AddHtlc { channel: 0, payment: 0, offered: true, amount: 2, cltv: 0 },
                 Commit { channel: 0, holder: false },
                 Commit { channel: 0, holder: true },
+                RevokeHolder { channel: 0 },
             ]),
             RunOutcome::Completed
         );
@@ -1431,7 +1563,11 @@ mod tests {
         );
         // Holder-only committed gain (holder_sat > counterparty.holder_sat) must also be skipped.
         assert_eq!(
-            h.run_enforcing(vec![Commit { channel: 0, holder: true }, BadBalance { channel: 0 }]),
+            h.run_enforcing(vec![
+                Commit { channel: 0, holder: true },
+                RevokeHolder { channel: 0 },
+                BadBalance { channel: 0 },
+            ]),
             RunOutcome::Completed
         );
     }
@@ -1444,14 +1580,71 @@ mod tests {
             h.run_enforcing(vec![
                 AddHtlc { channel: 0, payment: 0, offered: false, amount: 1, cltv: 4 },
                 Commit { channel: 0, holder: true },
+                RevokeHolder { channel: 0 },
                 Commit { channel: 0, holder: false },
                 AddHtlc { channel: 1, payment: 0, offered: true, amount: 3, cltv: 0 },
                 Commit { channel: 1, holder: true },
+                RevokeHolder { channel: 1 },
                 Reveal { channel: 1, payment: 0 },
             ]),
             RunOutcome::Completed
         );
         assert!(h.model.payments[0].as_ref().unwrap().preimage.is_none());
+    }
+
+    #[test]
+    fn interleaved_holder_validate_and_revoke_across_channels() {
+        use PaymentAction::*;
+        let mut h = NodePaymentsFuzz::new();
+        assert_eq!(
+            h.run_enforcing(vec![
+                Authorize { payment: 0, kind: 0, amount: 3, variant: 0, validity: 0 },
+                Authorize { payment: 1, kind: 0, amount: 3, variant: 0, validity: 0 },
+                AddHtlc { channel: 0, payment: 0, offered: true, amount: 3, cltv: 0 },
+                AddHtlc { channel: 1, payment: 1, offered: true, amount: 3, cltv: 0 },
+                Commit { channel: 0, holder: true },
+                Commit { channel: 1, holder: true },
+            ]),
+            RunOutcome::Completed
+        );
+        // Validating without revoking stages next_holder_commit_info without applying payments.
+        assert!(h.sessions[0].pending_holder.is_some());
+        assert!(h.sessions[1].pending_holder.is_some());
+        assert_eq!(h.sessions[0].hn, 1);
+        assert_eq!(h.sessions[1].hn, 1);
+        assert_eq!(h.model.payments[0].as_ref().unwrap().outgoing, [0, 0, 0]);
+        assert_eq!(h.model.payments[1].as_ref().unwrap().outgoing, [0, 0, 0]);
+        assert_eq!(
+            h.run_enforcing(vec![RevokeHolder { channel: 0 }, RevokeHolder { channel: 1 }]),
+            RunOutcome::Completed
+        );
+        assert!(h.sessions[0].pending_holder.is_none());
+        assert!(h.sessions[1].pending_holder.is_none());
+        assert_eq!(h.sessions[0].hn, 2);
+        assert_eq!(h.sessions[1].hn, 2);
+        assert_eq!(h.model.payments[0].as_ref().unwrap().outgoing, [20_000, 0, 0]);
+        assert_eq!(h.model.payments[1].as_ref().unwrap().outgoing, [0, 20_000, 0]);
+    }
+
+    #[test]
+    fn revoke_holder_skips_stale_excess_underflow() {
+        use PaymentAction::*;
+        let mut h = NodePaymentsFuzz::new();
+        // Stage an offered HTLC on channel 0 while preimage is unknown (no balance loss yet),
+        // then reveal the preimage before revoking so the pending commitment would now reduce
+        // claimable balance below excess_amount (0). Guarding avoids the apply_payments panic.
+        assert_eq!(
+            h.run_enforcing(vec![
+                Authorize { payment: 0, kind: 0, amount: 3, variant: 0, validity: 0 },
+                AddHtlc { channel: 0, payment: 0, offered: true, amount: 3, cltv: 0 },
+                Commit { channel: 0, holder: true },
+                Reveal { channel: 0, payment: 0 },
+                RevokeHolder { channel: 0 },
+            ]),
+            RunOutcome::Completed
+        );
+        assert!(h.sessions[0].pending_holder.is_some());
+        assert_eq!(h.sessions[0].hn, 1);
     }
 
     #[test]
