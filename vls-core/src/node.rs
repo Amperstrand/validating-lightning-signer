@@ -3357,6 +3357,129 @@ mod tests {
         assert!(channels.get(&channel_id).is_none());
     }
 
+    // #598 setup: node enforces balance
+    fn revoke_test_nodes() -> (Arc<Node>, Arc<Node>) {
+        let node = init_node(TEST_NODE_CONFIG, TEST_SEED[0]);
+        let node1 = init_node(TEST_NODE_CONFIG, TEST_SEED[1]);
+        let mut policy = make_default_simple_policy(Network::Testnet);
+        policy.enforce_balance = true;
+        node.set_validator_factory(Arc::new(SimpleValidatorFactory::new_with_policy(policy)));
+        (node, node1)
+    }
+
+    // node pays a 20_000 sat invoice from node1
+    fn add_revoke_test_invoice(node: &Node, node1: &Node, x: u8) -> (PaymentPreimage, PaymentHash) {
+        let preimage = PaymentPreimage([x; 32]);
+        let hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let raw = build_test_invoice_with_time_and_amount("invoice", &hash, now, 20_000_000);
+        node.add_invoice(sign_invoice(node1, raw)).unwrap();
+        (preimage, hash)
+    }
+
+    fn revoke_test_channels(node: &Arc<Node>, node1: &Arc<Node>) -> (Channel, Channel) {
+        let (id, _) = node.new_channel_with_random_id(node).unwrap();
+        let (id1, _) = node1.new_channel_with_random_id(node1).unwrap();
+        let points = node.get_channel(&id).unwrap().lock().unwrap().get_channel_basepoints();
+        let points1 = node1.get_channel(&id1).unwrap().lock().unwrap().get_channel_basepoints();
+        let path = DerivationPath::master();
+        let setup = make_test_channel_setup_with_points(true, points1);
+        let mut chan = node.setup_channel(id, None, setup, &path).unwrap();
+        let setup1 = make_test_channel_setup_with_points(false, points);
+        let mut chan1 = node1.setup_channel(id1, None, setup1, &path).unwrap();
+        next_state(&mut chan, &mut chan1, 0, 2_999_000, 0, vec![], vec![]);
+        (chan, chan1)
+    }
+
+    // Validate holder commitment 1 with an offered HTLC that is not yet in
+    // the counterparty commitment.
+    fn validate_with_offered_htlc(chan: &mut Channel, chan1: &mut Channel, hash: PaymentHash) {
+        let offered = vec![make_htlc(hash, 20_000, 1000)];
+        let point = chan.get_per_commitment_point(1).unwrap();
+        let (sig, htlc_sigs) = chan1
+            .sign_counterparty_commitment_tx_phase2(
+                &point,
+                1,
+                0,
+                0,
+                2_979_000,
+                offered.clone(),
+                vec![],
+            )
+            .unwrap();
+        chan.validate_holder_commitment_tx_phase2(
+            1,
+            0,
+            2_979_000,
+            0,
+            offered,
+            vec![],
+            &sig,
+            &htlc_sigs,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn revoke_holder_after_preimage_test() {
+        let (node, node1) = revoke_test_nodes();
+        let (preimage, hash) = add_revoke_test_invoice(&node, &node1, 7);
+        let (mut chan, mut chan1) = revoke_test_channels(&node, &node1);
+        validate_with_offered_htlc(&mut chan, &mut chan1, hash);
+        chan.htlcs_fulfilled(vec![preimage]);
+
+        let res = chan.revoke_previous_holder_commitment(1);
+        assert_eq!(res.unwrap_err().message(), "policy failure: shortfall 0 + 2980000 - 3000000");
+        assert!(chan.enforcement_state.next_holder_commit_info.is_some());
+        assert_eq!(chan.enforcement_state.next_holder_commit_num, 1);
+    }
+
+    #[test]
+    fn revoke_holder_same_invoice_two_channels_test() {
+        let (node, node1) = revoke_test_nodes();
+        let (_, hash) = add_revoke_test_invoice(&node, &node1, 7);
+        let (mut chan_a, mut chan_a1) = revoke_test_channels(&node, &node1);
+        let (mut chan_b, mut chan_b1) = revoke_test_channels(&node, &node1);
+        validate_with_offered_htlc(&mut chan_a, &mut chan_a1, hash);
+        validate_with_offered_htlc(&mut chan_b, &mut chan_b1, hash);
+
+        assert!(chan_a.revoke_previous_holder_commitment(1).is_ok());
+        let err = chan_b.revoke_previous_holder_commitment(1).unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            format!(
+                "policy failure: validate_payments: unbalanced payments on channel {}: [\"{}\"]",
+                chan_b.id0,
+                hash.0.to_hex()
+            )
+        );
+        assert!(chan_b.enforcement_state.next_holder_commit_info.is_some());
+        assert_eq!(node.get_state().payments[&hash].incoming_outgoing(), (0, 20_000));
+    }
+
+    #[test]
+    fn revoke_holder_shared_excess_two_channels_test() {
+        let (node, node1) = revoke_test_nodes();
+        let (preimage_a, hash_a) = add_revoke_test_invoice(&node, &node1, 7);
+        let (preimage_b, hash_b) = add_revoke_test_invoice(&node, &node1, 8);
+        let (mut chan_a, mut chan_a1) = revoke_test_channels(&node, &node1);
+        let (mut chan_b, mut chan_b1) = revoke_test_channels(&node, &node1);
+        // With the preimages known, each payment lowers our balance by 20_000,
+        // which only one of them can take from the excess.
+        node.get_state().excess_amount = 20_000;
+        chan_a.htlcs_fulfilled(vec![preimage_a, preimage_b]);
+        validate_with_offered_htlc(&mut chan_a, &mut chan_a1, hash_a);
+        validate_with_offered_htlc(&mut chan_b, &mut chan_b1, hash_b);
+
+        assert!(chan_a.revoke_previous_holder_commitment(1).is_ok());
+        let err = chan_b.revoke_previous_holder_commitment(1).unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(err.message(), "policy failure: shortfall 0 + 2980000 - 3000000");
+        assert!(chan_b.enforcement_state.next_holder_commit_info.is_some());
+        assert_eq!(node.get_state().excess_amount, 0);
+    }
+
     #[test]
     fn commitment_point_provider_test() {
         let node = init_node(TEST_NODE_CONFIG, TEST_SEED[0]);

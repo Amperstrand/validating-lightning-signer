@@ -1259,6 +1259,10 @@ impl Channel {
     ///
     /// The node should have persisted this state change first, because we cannot
     /// safely roll back a revocation.
+    ///
+    /// The payments are validated again, because node state may have changed since
+    /// validation. If they no longer pass, this returns a policy error without changing
+    /// state, and the node should treat it as fatal for the channel and force-close.
     pub fn revoke_previous_holder_commitment(
         &mut self,
         new_current_commitment_number: u64,
@@ -1291,17 +1295,29 @@ impl Channel {
             return Ok((holder_commitment_point, None));
         }
 
-        // checked above
-        let (info2, sigs) = self.enforcement_state.next_holder_commit_info.take().unwrap();
-        let incoming_payment_summary =
-            self.enforcement_state.incoming_payments_summary(Some(&info2), None);
-        let outgoing_payment_summary = self.enforcement_state.payments_summary(Some(&info2), None);
-
         let node = self.get_node();
         let mut state = node.get_state();
 
+        // checked above
+        let (info2, _) = self.enforcement_state.next_holder_commit_info.as_ref().unwrap();
+        let incoming_payment_summary =
+            self.enforcement_state.incoming_payments_summary(Some(info2), None);
+        let outgoing_payment_summary = self.enforcement_state.payments_summary(Some(info2), None);
         let delta =
-            self.enforcement_state.claimable_balances(&*state, Some(&info2), None, &self.setup);
+            self.enforcement_state.claimable_balances(&*state, Some(info2), None, &self.setup);
+
+        // Node state may have changed since validate_holder_commitment_tx, so validate
+        // again before changing any state or releasing the revocation secret.
+        state.validate_payments(
+            &self.id0,
+            &incoming_payment_summary,
+            &outgoing_payment_summary,
+            &delta,
+            validator.clone(),
+        )?;
+
+        // checked above
+        let (info2, sigs) = self.enforcement_state.next_holder_commit_info.take().unwrap();
 
         let (next_holder_commitment_point, maybe_old_secret) = self
             .advance_holder_commitment_state(
