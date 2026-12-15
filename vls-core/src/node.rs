@@ -280,15 +280,8 @@ impl RoutedPayment {
         self.incoming.insert(channel_id.clone(), incoming_amount_sat);
         self.outgoing.insert(channel_id.clone(), outgoing_amount_sat);
 
-        if let Some(inc_cltv) = incoming_cltv {
-            self.incoming_cltv_min =
-                Some(self.incoming_cltv_min.map_or(inc_cltv, |existing| existing.min(inc_cltv)));
-        }
-
-        if let Some(out_cltv) = outgoing_cltv {
-            self.outgoing_cltv_max =
-                Some(self.outgoing_cltv_max.map_or(out_cltv, |existing| existing.max(out_cltv)));
-        }
+        self.incoming_cltv_min = merge_cltv(self.incoming_cltv_min, incoming_cltv, u32::min);
+        self.outgoing_cltv_max = merge_cltv(self.outgoing_cltv_max, outgoing_cltv, u32::max);
     }
 
     /// Get CLTV bounds for validation
@@ -305,15 +298,17 @@ impl RoutedPayment {
         incoming_cltv: Option<u32>,
         outgoing_cltv: Option<u32>,
     ) -> Option<(u32, u32)> {
-        let incoming_min = match (self.incoming_cltv_min, incoming_cltv) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let outgoing_max = match (self.outgoing_cltv_max, outgoing_cltv) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let incoming_min = merge_cltv(self.incoming_cltv_min, incoming_cltv, u32::min);
+        let outgoing_max = merge_cltv(self.outgoing_cltv_max, outgoing_cltv, u32::max);
         incoming_min.zip(outgoing_max)
+    }
+}
+
+/// Merge a recorded CLTV bound with a new one, keeping the one `pick` chooses when both exist
+fn merge_cltv(recorded: Option<u32>, new: Option<u32>, pick: fn(u32, u32) -> u32) -> Option<u32> {
+    match (recorded, new) {
+        (Some(a), Some(b)) => Some(pick(a, b)),
+        (a, b) => a.or(b),
     }
 }
 
