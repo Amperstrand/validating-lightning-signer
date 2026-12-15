@@ -223,7 +223,7 @@ pub fn test_lightning_signer(postscript: fn()) {
 
     // Fulfill HTLC
     commit_num = 2;
-    channel.htlcs_fulfilled(vec![preimage1]);
+    channel.htlcs_fulfilled(vec![preimage1]).unwrap();
 
     next_state(&mut channel, &mut channel1, commit_num, 1_999_000, 1_000_000, vec![], vec![]);
 

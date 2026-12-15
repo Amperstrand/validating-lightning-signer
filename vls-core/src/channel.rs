@@ -3171,10 +3171,11 @@ impl Channel {
     /// Mark any in-flight payments (outgoing HTLCs) on this channel with the
     /// given preimage as filled.
     /// Any such payments adjust our expected balance downwards.
-    pub fn htlcs_fulfilled(&mut self, preimages: Vec<PaymentPreimage>) {
+    pub fn htlcs_fulfilled(&mut self, preimages: Vec<PaymentPreimage>) -> Result<(), Status> {
         let validator = self.validator();
         let node = self.get_node();
-        node.htlcs_fulfilled(&self.id0, preimages, validator);
+        node.htlcs_fulfilled(&self.id0, preimages, validator)?;
+        Ok(())
     }
 
     fn dummy_sig() -> Signature {

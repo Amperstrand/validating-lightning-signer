@@ -747,20 +747,15 @@ impl NodeState {
 
     /// Fulfills an HTLC.
     /// Performs bookkeeping on any invoice or routed payment with this payment hash.
+    /// Fails if `excess_amount` can't cover a routed payment's outgoing amount.
     pub fn htlc_fulfilled(
         &mut self,
         channel_id: &ChannelId,
         preimage: PaymentPreimage,
         validator: Arc<dyn Validator>,
-    ) -> bool {
+    ) -> Result<bool, ValidationError> {
         let payment_hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
         let mut fulfilled = false;
-        if let Some(issued) = self.issued_invoices.get_mut(&payment_hash) {
-            if !issued.is_fulfilled {
-                issued.is_fulfilled = true;
-                fulfilled = true;
-            }
-        }
         if let Some(payment) = self.payments.get_mut(&payment_hash) {
             // Getting an HTLC preimage moves HTLC values to the virtual balance of the recipient
             // on both input and output.
@@ -804,19 +799,80 @@ impl NodeState {
                         outgoing
                     );
                     if validator.enforce_balance() {
-                        self.excess_amount =
-                            self.excess_amount.checked_add(incoming).expect("NodeState.excess_amount + RoutedPayment incoming total should fit in u64");
-                        // TODO(519) convert to checked error
-                        self.excess_amount = self.excess_amount.checked_sub(outgoing).expect(
-                            "NodeState.excess_amount should cover RoutedPayment outgoing total",
-                        );
+                        self.excess_amount = self
+                            .excess_amount
+                            .checked_add(incoming)
+                            .expect("NodeState.excess_amount + RoutedPayment incoming total should fit in u64")
+                            .checked_sub(outgoing)
+                            .ok_or_else(|| {
+                                policy_error(
+                                    "policy-routing-balanced",
+                                    format!(
+                                        "shortfall {} + {} - {}",
+                                        self.excess_amount, incoming, outgoing
+                                    ),
+                                )
+                            })?;
                     }
                 }
                 payment.preimage = Some(preimage);
                 fulfilled = true;
             }
         }
-        fulfilled
+        // Only after the shortfall check, so a failure leaves the invoice unfulfilled
+        if let Some(issued) = self.issued_invoices.get_mut(&payment_hash) {
+            if !issued.is_fulfilled {
+                issued.is_fulfilled = true;
+                fulfilled = true;
+            }
+        }
+        Ok(fulfilled)
+    }
+
+    /// Fulfills HTLCs for a batch of preimages, see [NodeState::htlc_fulfilled].
+    /// If any preimage fails, the whole batch is rolled back.
+    pub fn htlcs_fulfilled(
+        &mut self,
+        channel_id: &ChannelId,
+        preimages: Vec<PaymentPreimage>,
+        validator: Arc<dyn Validator>,
+    ) -> Result<bool, ValidationError> {
+        // htlc_fulfilled only changes these fields, so saving them is enough to roll back
+        let saved_excess_amount = self.excess_amount;
+        let saved: Vec<_> = preimages
+            .iter()
+            .map(|preimage| {
+                let hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
+                let issued = self.issued_invoices.get(&hash).map(|i| i.is_fulfilled);
+                let payment = self.payments.get(&hash).map(|p| p.preimage);
+                (hash, issued, payment)
+            })
+            .collect();
+        let mut fulfilled = false;
+        for preimage in preimages.into_iter() {
+            match self.htlc_fulfilled(channel_id, preimage, Arc::clone(&validator)) {
+                Ok(f) => fulfilled = f || fulfilled,
+                Err(e) => {
+                    for (hash, issued, payment) in saved.into_iter() {
+                        if let Some(is_fulfilled) = issued {
+                            self.issued_invoices
+                                .get_mut(&hash)
+                                .expect("htlc_fulfilled does not remove issued invoices")
+                                .is_fulfilled = is_fulfilled;
+                        }
+                        if let Some(preimage) = payment {
+                            self.payments
+                                .get_mut(&hash)
+                                .expect("htlc_fulfilled does not remove payments")
+                                .preimage = preimage;
+                        }
+                    }
+                    self.excess_amount = saved_excess_amount;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(fulfilled)
     }
 
     fn prune_time(pstate: &PaymentState) -> Duration {
@@ -2773,16 +2829,13 @@ impl Node {
         channel_id: &ChannelId,
         preimages: Vec<PaymentPreimage>,
         validator: Arc<dyn Validator>,
-    ) {
+    ) -> Result<(), ValidationError> {
         let mut state = self.get_state();
-        let mut fulfilled = false;
-        for preimage in preimages.into_iter() {
-            fulfilled =
-                state.htlc_fulfilled(channel_id, preimage, Arc::clone(&validator)) || fulfilled;
-        }
+        let fulfilled = state.htlcs_fulfilled(channel_id, preimages, validator)?;
         if fulfilled {
             trace_node_state!(state);
         }
+        Ok(())
     }
 
     /// Add an invoice.
@@ -3950,7 +4003,7 @@ mod tests {
             ));
         }
         node.with_channel(&channel_id, |chan| {
-            chan.htlcs_fulfilled(vec![preimage]);
+            chan.htlcs_fulfilled(vec![preimage])?;
             Ok(())
         })
         .unwrap();
@@ -3987,7 +4040,7 @@ mod tests {
             ));
         }
         node.with_channel(&channel_id, |chan| {
-            chan.htlcs_fulfilled(vec![preimage]);
+            chan.htlcs_fulfilled(vec![preimage])?;
             Ok(())
         })
         .unwrap();
@@ -4214,9 +4267,99 @@ mod tests {
         {
             let mut state = node.get_state();
             assert!(!state.issued_invoices.get(&hash).unwrap().is_fulfilled);
-            state.htlc_fulfilled(&channel_id, preimage, invoice_validator.clone());
+            state.htlc_fulfilled(&channel_id, preimage, invoice_validator.clone()).unwrap();
             assert!(state.issued_invoices.get(&hash).unwrap().is_fulfilled);
         }
+    }
+
+    #[test]
+    fn routed_preimage_shortfall_test() {
+        let (node, channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let preimage = PaymentPreimage([2; 32]);
+        let hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
+
+        // also an issued invoice, which must stay unfulfilled when the check fails
+        node.sign_bolt11_invoice(build_test_invoice("invoice", &hash)).unwrap();
+
+        // demoting the tag to a warning must not skip the check
+        let mut policy = make_default_simple_policy(Network::Testnet);
+        policy.enforce_balance = true;
+        policy.filter =
+            PolicyFilter { rules: vec![FilterRule::new_warn("policy-routing-balanced")] };
+        let factory = SimpleValidatorFactory::new_with_policy(policy);
+        let validator = factory.make_validator(Network::Testnet, node.get_id(), None);
+
+        let mut state = node.get_state();
+        let mut payment = RoutedPayment::new();
+        payment.apply(&channel_id, 0, 100, None, None);
+        state.payments.insert(hash, payment);
+
+        // excess_amount can't cover the outgoing amount
+        state.excess_amount = 99;
+        assert_eq!(
+            state.htlc_fulfilled(&channel_id, preimage, validator.clone()),
+            Err(policy_error("policy-routing-balanced", "shortfall 99 + 0 - 100"))
+        );
+        assert_eq!(state.excess_amount, 99);
+        assert!(!state.payments.get(&hash).unwrap().is_fulfilled());
+        assert!(!state.issued_invoices.get(&hash).unwrap().is_fulfilled);
+
+        // excess_amount covers the outgoing amount
+        state.excess_amount = 150;
+        assert_eq!(state.htlc_fulfilled(&channel_id, preimage, validator.clone()), Ok(true));
+        assert_eq!(state.excess_amount, 50);
+        assert!(state.payments.get(&hash).unwrap().is_fulfilled());
+        assert!(state.issued_invoices.get(&hash).unwrap().is_fulfilled);
+    }
+
+    #[test]
+    fn routed_preimage_batch_rollback_test() {
+        let (node, channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let preimage1 = PaymentPreimage([3; 32]);
+        let hash1 = PaymentHash(Sha256Hash::hash(&preimage1.0).to_byte_array());
+        let preimage2 = PaymentPreimage([4; 32]);
+        let hash2 = PaymentHash(Sha256Hash::hash(&preimage2.0).to_byte_array());
+
+        node.sign_bolt11_invoice(build_test_invoice("invoice", &hash1)).unwrap();
+
+        let mut policy = make_default_simple_policy(Network::Testnet);
+        policy.enforce_balance = true;
+        let factory = SimpleValidatorFactory::new_with_policy(policy);
+        let validator = factory.make_validator(Network::Testnet, node.get_id(), None);
+
+        let mut state = node.get_state();
+        let mut payment1 = RoutedPayment::new();
+        payment1.apply(&channel_id, 0, 100, None, None);
+        state.payments.insert(hash1, payment1);
+        let mut payment2 = RoutedPayment::new();
+        payment2.apply(&channel_id, 0, 100, None, None);
+        state.payments.insert(hash2, payment2);
+
+        // the first preimage is covered, the second is not
+        state.excess_amount = 150;
+        assert_eq!(
+            state.htlcs_fulfilled(&channel_id, vec![preimage1, preimage2], validator.clone()),
+            Err(policy_error("policy-routing-balanced", "shortfall 50 + 0 - 100"))
+        );
+
+        // the first preimage was rolled back too
+        assert_eq!(state.excess_amount, 150);
+        assert!(!state.payments.get(&hash1).unwrap().is_fulfilled());
+        assert!(!state.issued_invoices.get(&hash1).unwrap().is_fulfilled);
+        assert!(!state.payments.get(&hash2).unwrap().is_fulfilled());
+
+        // a retry with enough excess applies the whole batch
+        state.excess_amount = 200;
+        assert_eq!(
+            state.htlcs_fulfilled(&channel_id, vec![preimage1, preimage2], validator.clone()),
+            Ok(true)
+        );
+        assert_eq!(state.excess_amount, 0);
+        assert!(state.payments.get(&hash1).unwrap().is_fulfilled());
+        assert!(state.issued_invoices.get(&hash1).unwrap().is_fulfilled);
+        assert!(state.payments.get(&hash2).unwrap().is_fulfilled());
     }
 
     #[test]
