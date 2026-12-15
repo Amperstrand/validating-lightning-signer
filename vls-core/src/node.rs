@@ -2722,8 +2722,26 @@ impl Node {
         Ok(())
     }
 
-    /// Replace the node's allowlist with the provided allowlist.
+    /// Replace the node's allowlist with the provided allowlist, and persist it.
+    ///
+    /// For an in-memory-only replacement, see
+    /// [`Node::unsafe_nonpersisting_replace_allowlist`].
     pub fn set_allowlist(&self, list: &[String]) -> Result<(), Status> {
+        let state = self.replace_allowlist(list)?;
+        self.update_allowlist(&state)?;
+        Ok(())
+    }
+
+    /// Replace the node's allowlist in memory only, leaving the persisted allowlist as it was.
+    ///
+    /// The change is lost on restart, and the in-memory and persisted allowlists differ until
+    /// then.  Meant for one-off runs, such as recovery, that must not change stored signer state.
+    pub fn unsafe_nonpersisting_replace_allowlist(&self, list: &[String]) -> Result<(), Status> {
+        drop(self.replace_allowlist(list)?);
+        Ok(())
+    }
+
+    fn replace_allowlist(&self, list: &[String]) -> Result<MutexGuard<'_, NodeState>, Status> {
         let mut state = self.get_state();
         state.allowlist.clear();
         for a in list.iter() {
@@ -2731,8 +2749,7 @@ impl Node {
                 .map_err(|e| invalid_argument(format!("could not parse {}", e)))?;
             state.allowlist.insert(allowable);
         }
-        self.update_allowlist(&state)?;
-        Ok(())
+        Ok(state)
     }
 
     fn update_allowlist(&self, state: &MutexGuard<NodeState>) -> Result<(), Status> {
@@ -5390,6 +5407,25 @@ mod tests {
         assert!(update_channel > 0, "maybe_sync_persister did not write the ready channel");
         assert!(update_tracker > 0, "maybe_sync_persister did not write the tracker");
         assert!(allowlist > 0, "maybe_sync_persister did not write the allowlist");
+    }
+
+    #[test]
+    fn test_nonpersisting_replace_allowlist_does_not_persist() {
+        let persister = Arc::new(RecordingPersister::new(false));
+        let node = make_node_with_persister(persister.clone());
+        let stored = "tb1qhetd7l0rv6kca6wvmt25ax5ej05eaat9q29z7z".to_string();
+        let replacement = "mv4rnyY3Su5gjcDNzbMLKBQkBicCtHUtFB".to_string();
+        assert_status_ok!(node.set_allowlist(&[stored.clone()]));
+
+        persister.reset();
+        assert_status_ok!(node.unsafe_nonpersisting_replace_allowlist(&[replacement.clone()]));
+
+        assert_eq!(node.allowlist().expect("allowlist"), vec![format!("address:{}", replacement)]);
+        assert_eq!(persister.counts(), (0, 0, 0, 0));
+
+        // set_allowlist still persists
+        assert_status_ok!(node.set_allowlist(&[replacement.clone()]));
+        assert_eq!(persister.counts(), (0, 0, 0, 1));
     }
 
     #[test]
