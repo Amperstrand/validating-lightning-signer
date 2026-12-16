@@ -190,7 +190,7 @@ impl LoopbackChannelSigner {
         let commitment_number = INITIAL_COMMITMENT_NUMBER - holder_tx.commitment_number();
         self.signer
             .with_channel(&self.node_id, &self.channel_id, |chan| {
-                chan.htlcs_fulfilled(outbound_htlc_preimages);
+                chan.htlcs_fulfilled(outbound_htlc_preimages)?;
                 let (offered_htlcs, received_htlcs) =
                     LoopbackChannelSigner::convert_to_htlc_info2(holder_tx.nondust_htlcs());
                 chan.validate_holder_commitment_tx_phase2(
@@ -373,11 +373,14 @@ impl EcdsaChannelSigner for LoopbackChannelSigner {
         let to_counterparty_value_sat = commitment_tx.to_broadcaster_value_sat();
         let feerate_per_kw = commitment_tx.negotiated_feerate_per_kw();
 
+        // One call, so a failure rolls back both lists
+        let mut htlc_preimages = inbound_htlc_preimages;
+        htlc_preimages.extend(outbound_htlc_preimages);
+
         let (commitment_sig, htlc_sigs) = self
             .signer
             .with_channel(&self.node_id, &self.channel_id, |chan| {
-                chan.htlcs_fulfilled(inbound_htlc_preimages);
-                chan.htlcs_fulfilled(outbound_htlc_preimages);
+                chan.htlcs_fulfilled(htlc_preimages)?;
                 chan.sign_counterparty_commitment_tx_phase2(
                     &per_commitment_point,
                     commitment_number,
