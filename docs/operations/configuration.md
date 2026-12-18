@@ -122,6 +122,12 @@ Repeated arguments (like `--policy-filter`) can use TOML arrays:
 policy-filter = ["policy-channel-safe-type:warn", "policy-commitment-fee-range:warn"]
 ```
 
+Flags (like `--dry-run`) take a boolean. `true` passes the flag and `false` leaves it out, so `false` can't turn off a flag already given on the command line:
+
+```toml
+dry-run = true
+```
+
 ### TOML Limitations
 
 **TOML tables (nested sections) are silently ignored.** The parser flattens only top-level scalar values and arrays into CLI arguments. Any `[section]` or `[section.subsection]` blocks are dropped.
