@@ -281,18 +281,23 @@ fn toml_to_configs(path: &OsStr) -> Vec<String> {
             let vals = convert_toml_value(k, value);
             vals.into_iter()
         })
-        .map(|(k, v)| format!("--{}={}", k, v).to_string())
+        .map(|(k, v)| match v {
+            Some(v) => format!("--{}={}", k, v),
+            None => format!("--{}", k),
+        })
         .collect();
     configs
 }
 
-fn convert_toml_value(key: String, value: Value) -> Vec<(String, String)> {
+fn convert_toml_value(key: String, value: Value) -> Vec<(String, Option<String>)> {
     match value {
-        Value::String(s) => vec![(key, s)],
-        Value::Integer(v) => vec![(key, v.to_string())],
-        Value::Float(v) => vec![(key, v.to_string())],
-        Value::Boolean(v) => vec![(key, v.to_string())],
-        Value::Datetime(v) => vec![(key, v.to_string())],
+        Value::String(s) => vec![(key, Some(s))],
+        Value::Integer(v) => vec![(key, Some(v.to_string()))],
+        Value::Float(v) => vec![(key, Some(v.to_string()))],
+        // boolean args are flags, which take no value
+        Value::Boolean(true) => vec![(key, None)],
+        Value::Boolean(false) => vec![],
+        Value::Datetime(v) => vec![(key, Some(v.to_string()))],
         Value::Array(a) =>
             a.into_iter().flat_map(|v| convert_toml_value(key.clone(), v)).collect::<Vec<_>>(),
         Value::Table(_) => vec![],
@@ -476,6 +481,36 @@ mod tests {
         assert!(args.velocity_control.is_some());
         // config file overrides command line because it comes last
         assert_eq!(args.network, Network::Regtest);
+    }
+
+    #[test]
+    fn clap_with_config_file_bool_test() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "integration-test = true\ndry-run = false\n").unwrap();
+        let env_args: Vec<String> = vec!["vlsd", "--config", file.path().to_str().unwrap()]
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        let args: SignerArgs = parse_args_and_config_from("", &env_args).unwrap();
+        assert!(args.integration_test);
+        assert!(!args.dry_run);
+    }
+
+    #[test]
+    fn clap_with_config_file_false_keeps_cli_flag_test() {
+        // `false` only leaves the flag out, so it can't turn off a flag given on the command line,
+        // whichever side of the config file the flag is on
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "dry-run = false\n").unwrap();
+        let config = file.path().to_str().unwrap();
+        for env_args in [
+            vec!["vlsd", "--dry-run", "--config", config],
+            vec!["vlsd", "--config", config, "--dry-run"],
+        ] {
+            let env_args: Vec<String> = env_args.into_iter().map(|s| s.to_string()).collect();
+            let args: SignerArgs = parse_args_and_config_from("", &env_args).unwrap();
+            assert!(args.dry_run, "args {:?}", env_args);
+        }
     }
 
     #[test]
