@@ -555,10 +555,16 @@ impl NodeState {
                 outgoing_sat * 1000,
                 invoiced_amount,
             ) {
-                if payment.is_some() && invoiced_amount.is_none() {
-                    // TODO(331) workaround for an uninvoiced existing payment
-                    // is allowed to go out of balance because LDK does not
-                    // provide the preimage in time and removes the incoming HTLC first.
+                // TODO(331) workaround for an uninvoiced existing payment
+                // is allowed to go out of balance because LDK does not
+                // provide the preimage in time and removes the incoming HTLC first.
+                // That only ever shrinks the incoming side, so the total outgoing
+                // amount must not grow.  Any committed incoming HTLC creates the
+                // payment entry, so without this a node could reuse that payment hash
+                // to add unbounded outgoing HTLCs, on any channel (#589).
+                let allow_existing_unbalanced = invoiced_amount.is_none()
+                    && payment.is_some_and(|p| outgoing_sat <= p.incoming_outgoing().1);
+                if allow_existing_unbalanced {
                     #[cfg(not(feature = "log_pretty_print"))]
                     warn!(
                         "unbalanced routed payment on channel {} for hash {:?} \
@@ -3497,6 +3503,100 @@ mod tests {
     }
 
     #[test]
+    fn uninvoiced_routed_payment_balance_test() {
+        let (node, channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let channel_id2 = ChannelId::new(&hex_decode(TEST_CHANNEL_ID[1]).unwrap());
+        let policy = make_default_simple_policy(Network::Testnet);
+        let validator = SimpleValidatorFactory::new_with_policy(policy).make_validator(
+            Network::Testnet,
+            node.get_id(),
+            None,
+        );
+        let hash = PaymentHash([1; 32]);
+        let amount = |a| -> Map<PaymentHash, u64> { vec![(hash, a)].into_iter().collect() };
+        let mut state = node.get_state();
+        let mut update = |channel_id: &ChannelId, incoming, outgoing| {
+            state.validate_and_apply_payments(
+                channel_id,
+                &amount(incoming),
+                &amount(outgoing),
+                &Default::default(),
+                validator.clone(),
+            )
+        };
+
+        assert_validation_ok!(update(&channel_id, 100, 0));
+        assert_validation_ok!(update(&channel_id2, 0, 90));
+
+        // an existing payment must not let outgoing grow past incoming
+        let result = update(&channel_id2, 0, 101);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+
+        // TODO(331) LDK can remove the incoming HTLC before it provides the preimage
+        assert_validation_ok!(update(&channel_id, 0, 0));
+        assert_validation_ok!(update(&channel_id2, 0, 90));
+
+        // but nothing can be added while unbalanced
+        let result = update(&channel_id2, 0, 91);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+
+        // shrinking outgoing while unbalanced is accepted
+        assert_validation_ok!(update(&channel_id2, 0, 40));
+
+        // and it can't grow back afterwards
+        let result = update(&channel_id2, 0, 90);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+    }
+
+    #[test]
+    fn uninvoiced_routed_payment_other_channel_test() {
+        let (node, _channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let channel_in = ChannelId::new(&[1; 32]);
+        let channel_out1 = ChannelId::new(&[2; 32]);
+        let channel_out2 = ChannelId::new(&[3; 32]);
+        let policy = make_default_simple_policy(Network::Testnet);
+        let validator = SimpleValidatorFactory::new_with_policy(policy).make_validator(
+            Network::Testnet,
+            node.get_id(),
+            None,
+        );
+        let hash = PaymentHash([1; 32]);
+        let amount = |a| -> Map<PaymentHash, u64> { vec![(hash, a)].into_iter().collect() };
+        let mut state = node.get_state();
+        let mut update = |channel_id: &ChannelId, incoming, outgoing| {
+            state.validate_and_apply_payments(
+                channel_id,
+                &amount(incoming),
+                &amount(outgoing),
+                &Default::default(),
+                validator.clone(),
+            )
+        };
+
+        assert_validation_ok!(update(&channel_in, 100, 0));
+        assert_validation_ok!(update(&channel_out1, 0, 90));
+
+        // a second outgoing channel can't push the total past the incoming amount
+        let result = update(&channel_out2, 0, 11);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+        assert_validation_ok!(update(&channel_out2, 0, 10));
+
+        // the incoming HTLC goes away first (TODO(331)), leaving the payment unbalanced
+        assert_validation_ok!(update(&channel_in, 0, 0));
+        assert_validation_ok!(update(&channel_out1, 0, 90));
+        assert_validation_ok!(update(&channel_out2, 0, 10));
+
+        // a different channel can't add outgoing to the unbalanced payment either
+        let channel_out3 = ChannelId::new(&[4; 32]);
+        let result = update(&channel_out3, 0, 1);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+        let result = update(&channel_out2, 0, 11);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+    }
+
+    #[test]
     fn invoice_test() {
         let payee_node = init_node(TEST_NODE_CONFIG, TEST_SEED[0]);
         let (node, channel_id) =
@@ -3569,7 +3669,7 @@ mod tests {
 
         assert_eq!(state.summary(), ("NodeState::summary 022d: 1 invoices, 0 issued_invoices, 1 payments, excess_amount 0, dbid_high_water_mark 0".to_string(), false));
 
-        // hash1 has no invoice, fails with strict validator, but only initially
+        // hash1 has no invoice, fails with strict validator
         let result = state.validate_and_apply_payments(
             &channel_id,
             &Map::new(),
@@ -3593,7 +3693,7 @@ mod tests {
 
         assert_eq!(state.summary(), ("NodeState::summary 022d: 1 invoices, 0 issued_invoices, 2 payments, excess_amount 0, dbid_high_water_mark 0".to_string(), false));
 
-        // TODO(331) hash1 has no invoice, passes with strict validator once the payment exists
+        // hash1 has no invoice, outgoing can't grow even though the payment exists
         let result = state.validate_and_apply_payments(
             &channel_id,
             &Map::new(),
@@ -3601,7 +3701,7 @@ mod tests {
             &Default::default(),
             strict_validator.clone(),
         );
-        assert_validation_ok!(result);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
 
         assert_eq!(state.summary(), ("NodeState::summary 022d: 1 invoices, 0 issued_invoices, 2 payments, excess_amount 0, dbid_high_water_mark 0".to_string(), false));
 
@@ -5329,7 +5429,7 @@ mod tests {
         let result = state.validate_payments(
             &channel_id,
             &vec![(terminal_hash1, 225)].into_iter().collect(),
-            &vec![(orig_hash1, 150)].into_iter().collect(),
+            &vec![(orig_hash1, 50)].into_iter().collect(),
             &Default::default(),
             validator.clone(),
         );
