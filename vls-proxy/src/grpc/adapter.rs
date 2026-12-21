@@ -133,7 +133,6 @@ impl ProtocolAdapter {
     pub fn start_stream_reader(&self, mut stream: Streaming<SignerResponse>) -> JoinHandle<()> {
         let requests = self.requests.clone();
         let shutdown_signal = self.shutdown_signal.clone();
-        let shutdown_trigger = self.shutdown_trigger.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {

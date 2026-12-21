@@ -614,48 +614,96 @@ impl Validator for SimpleValidator {
                             );
                         }
 
-                        if chan.enforcement_state.next_holder_commit_num != 1 {
-                            policy_err!(
-                                self,
-                                "policy-onchain-initial-commitment-countersigned",
-                                "initial holder commitment not validated",
+                        if let Some(prev_funding) =
+                            chan.enforcement_state.prev_funding_commitment.as_ref()
+                        {
+                            // Splice of an EXISTING channel (playground
+                            // #268 EC-5): the fresh-open walls below do
+                            // not apply — an existing channel carries
+                            // commitment history (num != 1) and the era
+                            // convention sends the fundee's post-splice
+                            // balance in push_value, including on inbound
+                            // channels. The value and script checks above
+                            // already tied this output to the channel's
+                            // current (new-era) setup. The splice shape
+                            // additionally requires the psbt to spend the
+                            // retiring funding outpoint — tying the new
+                            // funding to the era it replaces; that input
+                            // is co-signed separately (SignSpliceTx) under
+                            // the retiring era's keys and value view. The
+                            // full new funding value counts as beneficial:
+                            // it redeems the retiring funding input —
+                            // counted at full value on the input side —
+                            // plus fresh wallet contributions; the split
+                            // between the parties is enforced at the
+                            // commitment layer (carried balance + push).
+                            if !tx
+                                .input
+                                .iter()
+                                .any(|txin| txin.previous_output == prev_funding.outpoint)
+                            {
+                                policy_err!(
+                                    self,
+                                    "policy-onchain-splice-must-spend-retiring-funding",
+                                    "splice psbt must spend the retiring funding outpoint {}",
+                                    prev_funding.outpoint
+                                );
+                            }
+                            debug!(
+                                "output {} ({}) splice-funds channel {}",
+                                outndx,
+                                output.value.to_sat(),
+                                chan.id()
                             );
-                        }
-                        if !chan.setup.is_outbound {
-                            policy_err!(
-                                self,
-                                "policy-onchain-no-fund-inbound",
-                                "can't sign for inbound channel: dual-funding not supported yet",
-                            );
-                        }
-                        let push_val_sat = chan.setup.push_value_msat / 1000;
-                        if push_val_sat > 0 {
-                            policy_err!(
-                                self,
-                                "policy-onchain-no-channel-push",
-                                "channel push not allowed: dual-funding not supported yet",
-                            );
-                        }
-                        let our_value =
-                            chan.setup.channel_value_sat.checked_sub(push_val_sat).ok_or_else(
-                                || {
-                                    policy_error(
-                                        "policy-onchain-fee-range",
-                                        format!(
-                                            "channel value underflow: {} - {}",
-                                            chan.setup.channel_value_sat, push_val_sat
-                                        ),
-                                    )
-                                },
+                            beneficial_sum = add_beneficial_output!(
+                                beneficial_sum,
+                                chan.setup.channel_value_sat,
+                                "splice funding value"
                             )?;
-                        debug!(
-                            "output {} ({}) funds channel {}",
-                            outndx,
-                            output.value.to_sat(),
-                            chan.id()
-                        );
-                        beneficial_sum =
-                            add_beneficial_output!(beneficial_sum, our_value, "channel value")?;
+                        } else {
+                            if chan.enforcement_state.next_holder_commit_num != 1 {
+                                policy_err!(
+                                    self,
+                                    "policy-onchain-initial-commitment-countersigned",
+                                    "initial holder commitment not validated",
+                                );
+                            }
+                            if !chan.setup.is_outbound {
+                                policy_err!(
+                                    self,
+                                    "policy-onchain-no-fund-inbound",
+                                    "can't sign for inbound channel: dual-funding not supported yet",
+                                );
+                            }
+                            let push_val_sat = chan.setup.push_value_msat / 1000;
+                            if push_val_sat > 0 {
+                                policy_err!(
+                                    self,
+                                    "policy-onchain-no-channel-push",
+                                    "channel push not allowed: dual-funding not supported yet",
+                                );
+                            }
+                            let our_value =
+                                chan.setup.channel_value_sat.checked_sub(push_val_sat).ok_or_else(
+                                    || {
+                                        policy_error(
+                                            "policy-onchain-fee-range",
+                                            format!(
+                                                "channel value underflow: {} - {}",
+                                                chan.setup.channel_value_sat, push_val_sat
+                                            ),
+                                        )
+                                    },
+                                )?;
+                            debug!(
+                                "output {} ({}) funds channel {}",
+                                outndx,
+                                output.value.to_sat(),
+                                chan.id()
+                            );
+                            beneficial_sum =
+                                add_beneficial_output!(beneficial_sum, our_value, "channel value")?;
+                        }
                     }
                     _ => panic!("this can't happen"),
                 };
@@ -2015,65 +2063,26 @@ impl SimpleValidator {
                 // no-initial-htlcs and fee checks above will ensure
                 // that our share is valid.
 
-                // The fundee is only entitled to push_value — plus, on a
-                // spliced channel, the balance they already held in the
-                // prior funding era (BOLTs #1160 starts a fresh
-                // commitment-number era on the new funding, so the
-                // first new-era commitment re-runs these num-0 checks
-                // while legitimately carrying prior-era balances; the
-                // signer itself snapshotted those totals at the splice
-                // swap — snapshot_funding_for_splice).
-                let carried_fundee_sat = estate
-                    .prev_funding_commitment
-                    .as_ref()
-                    // The carried term is the PRIOR funding's balance only:
-                    // an old-funding num-0 retransmission routes through the
-                    // retiring setup, whose outpoint IS the snapshot's —
-                    // counting that same funding's snapshot on top of its own
-                    // push would let the old commitment pay the fundee up to
-                    // 2P (issue #18).
-                    .filter(|prev| prev.outpoint != setup.funding_outpoint)
-                    .map(|prev| {
-                        // The fundee's prior entitlement: their own last
-                        // commitment's broadcaster value, falling back to
-                        // the holder view's countersigner value when the
-                        // counterparty never signed one on the old funding —
-                        // and floored by the retiring setup's push (the
-                        // entitlement of a funding whose commitments were
-                        // never exchanged before the splice).
-                        let (from_commitments, unexchanged_era) =
-                            match (
-                                prev.current_counterparty_info.as_ref(),
-                                prev.current_holder_info.as_ref(),
-                            ) {
-                                (Some(cp_info), _) => (cp_info.to_broadcaster_value_sat, false),
-                                (None, Some(holder_info)) => {
-                                    (holder_info.to_countersigner_value_sat, false)
-                                }
-                                (None, None) => (0, true),
-                            };
-                        // The retiring push floors the fundee's carried
-                        // entitlement ONLY when no commitment was ever
-                        // exchanged on the retiring funding (an immediate
-                        // splice: the push is then the fundee's sole
-                        // prior-era entitlement). Once a commitment was
-                        // exchanged, its recorded balance — including one
-                        // spent below the push — is the authoritative
-                        // prior-era state.
-                        if unexchanged_era {
-                            prev.retiring_push_value_msat / 1000
-                        } else {
-                            from_commitments
-                        }
-                    })
-                    .unwrap_or(0);
-                if counterparty_value_sat > setup.push_value_msat / 1000 + carried_fundee_sat {
+                // The fundee's allowance for the first commitment of a
+                // funding era is exactly the reported push_value: the
+                // CLN convention (lightning-playground #268 EC-2, now
+                // upstream CLN commit 4d659752d "channeld: tell hsmd the
+                // non-opener's balance after a splice", first released
+                // in v26.12) sends the fundee's FULL post-splice balance
+                // there — pre-splice owed[] plus their signed
+                // contribution — selected by channel-opener role. The
+                // signer-side carried-balance term that used to be added
+                // here double-counted that balance against the honest
+                // report (an over-allowance of exactly the carried
+                // amount), and its snapshot floor duplicated what
+                // owed[] already carries upstream; both are dropped
+                // (owner decision 2026-09-30, handoff item 1(b)).
+                if counterparty_value_sat > setup.push_value_msat / 1000 {
                     policy_err!(
                         self,
                         "policy-commitment-initial-funding-value",
-                        "initial commitment may only send push_value_msat ({}) plus prior-era balance ({}) to fundee",
-                        setup.push_value_msat,
-                        carried_fundee_sat
+                        "initial commitment may only send push_value_msat ({}) to fundee",
+                        setup.push_value_msat
                     );
                 }
             }
@@ -2123,7 +2132,11 @@ pub fn make_default_simple_policy(network: Network) -> SimplePolicy {
             max_htlcs: 1000,
             max_htlc_value_sat: 16_777_216, // lnd itest: multi-hop_htlc_error_propagation
             use_chain_state: false,
-            min_feerate_per_kw: 253,     // testnet/regtest observed
+            // Regtest has no fee market: CLN's regtest estimates
+            // (e.g. a 226 sat/kw sweep estimate) float just under the
+            // observed-network floor and get refused. Keep the floor for
+            // the real test networks; regtest runs beneath it.
+            min_feerate_per_kw: if network == Network::Regtest { 200 } else { 253 }, // testnet observed
             max_feerate_per_kw: 333_333, // 301_096 observed in testnet
             enforce_balance: false,
             max_routing_fee_msat: 222_000, // CLN test_pay_avoid_low_fee_chan_1: 200_000
