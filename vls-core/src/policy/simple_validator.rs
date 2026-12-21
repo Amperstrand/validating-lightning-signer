@@ -2581,7 +2581,7 @@ mod tests {
         assert_policy_err!(
             status,
             "policy-commitment-initial-funding-value",
-            "validate_commitment_tx: initial commitment may only send push_value_msat (0) plus prior-era balance (0) to fundee"
+            "validate_commitment_tx: initial commitment may only send push_value_msat (0) to fundee"
         );
     }
 
