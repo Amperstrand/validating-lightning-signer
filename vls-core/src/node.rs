@@ -3502,7 +3502,7 @@ mod tests {
         let (preimage, hash) = add_revoke_test_invoice(&node, &node1, 7);
         let (mut chan, mut chan1) = revoke_test_channels(&node, &node1);
         validate_with_offered_htlc(&mut chan, &mut chan1, hash);
-        chan.htlcs_fulfilled(vec![preimage]);
+        chan.htlcs_fulfilled(vec![preimage]).unwrap();
 
         let res = chan.revoke_previous_holder_commitment(1);
         assert_eq!(res.unwrap_err().message(), "policy failure: shortfall 0 + 2980000 - 3000000");
@@ -3544,7 +3544,7 @@ mod tests {
         // With the preimages known, each payment lowers our balance by 20_000,
         // which only one of them can take from the excess.
         node.get_state().excess_amount = 20_000;
-        chan_a.htlcs_fulfilled(vec![preimage_a, preimage_b]);
+        chan_a.htlcs_fulfilled(vec![preimage_a, preimage_b]).unwrap();
         validate_with_offered_htlc(&mut chan_a, &mut chan_a1, hash_a);
         validate_with_offered_htlc(&mut chan_b, &mut chan_b1, hash_b);
 
