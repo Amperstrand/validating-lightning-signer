@@ -312,12 +312,13 @@ impl<C: 'static + Client> SignerLoop<C> {
                     }
                     _ = self.do_proxy_msg(raw_msg, /*ONEWAY*/ true)?;
                 }
-                // Explicit v1 dev-preinit (wire type 99) handling: without
+                // Explicit v1 dev-preinit (wire type 90) handling: without
                 // this arm the message falls through to the generic
                 // unknown-type path and surfaces as a bogus
                 // HsmdInitReplyFailure(error_code = 99) — a dirty signal on
                 // the permanent-error channel for a message that is not a
                 // channel request at all. Preinit is oneway by nature.
+                #[cfg(feature = "developer")]
                 Message::HsmdDevPreinit(_) => {
                     if !self.is_root() {
                         error!(

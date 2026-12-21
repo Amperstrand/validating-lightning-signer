@@ -225,14 +225,13 @@ mod tests {
             .expect("straggler accepted despite the cross-funding snapshot");
     }
 
-    // Issue #18 (PR #11 review debt): an old-funding num-0
-    // retransmission during the splice window must NOT count the
-    // snapshot of that SAME funding as prior-era carried balance. In
-    // the no-commitment-snapshot case both the retiring view's push and
-    // the snapshot's unexchanged-era floor are the retiring push P, so
-    // the buggy check allowed the old commitment to pay the fundee up
-    // to 2P. The successor funding's first commitment still carries
-    // the prior era legitimately (push + P).
+    // Issue #18 (PR #11 review debt), restated under the reported-
+    // entitlement convention (upstream CLN 4d659752d, v26.12): an
+    // old-funding num-0 retransmission during the splice window is
+    // bounded by that funding's OWN reported push — the retiring
+    // view's snapshot never widens it. The successor funding's first
+    // commitment is bounded by the NEW era's reported push (which the
+    // EC-2 host computes as the fundee's full post-splice balance).
     #[test]
     fn splice_window_old_funding_num0_cannot_recount_own_snapshot() {
         let node_ctx = test_node_ctx(1);
@@ -293,8 +292,8 @@ mod tests {
             .expect("per-commitment point");
 
         // The old-funding num-0 retransmission claims P + extra for the
-        // fundee — over the retiring view's own push but under the 2P
-        // the buggy check allowed. Must be refused with carried balance 0.
+        // fundee — over the retiring view's own report. Must be refused
+        // with the allowance being exactly the reported push.
         let refusal = node_ctx.node.with_channel(&channel_id, |chan| {
             chan.sign_counterparty_commitment_tx_phase2(
                 old_setup.funding_outpoint,
@@ -309,19 +308,38 @@ mod tests {
         });
         let err = refusal
             .err()
-            .expect("old-funding num-0 retransmission must not count its own snapshot as carried balance");
+            .expect("old-funding num-0 retransmission is bounded by its own reported push");
         assert!(
             err.message().contains(&format!(
-                "push_value_msat ({}) plus prior-era balance (0)",
+                "push_value_msat ({})",
                 push_sat * 1000
             )),
             "unexpected refusal: {}",
             err.message()
         );
 
-        // The successor funding's num-0 still carries the prior era:
-        // push (P) + carried (P) is legal there.
+        // The successor funding's num-0 is bounded by the NEW era's
+        // reported push: in this harness the new setup carries the same
+        // push P, so paying exactly P is legal while the pre-drop
+        // "push + carried" shape (2P) must refuse.
         let legal = node_ctx.node.with_channel(&channel_id, |chan| {
+            chan.sign_counterparty_commitment_tx_phase2(
+                new_outpoint,
+                &remote_point,
+                0,
+                3755,
+                1_095_450 - 3755 - push_sat,
+                push_sat,
+                vec![],
+                vec![],
+            )
+        });
+        assert!(
+            legal.is_ok(),
+            "new-funding num-0 must accept the reported entitlement, got {:?}",
+            legal.err().map(|e| e.message().to_string())
+        );
+        let over = node_ctx.node.with_channel(&channel_id, |chan| {
             chan.sign_counterparty_commitment_tx_phase2(
                 new_outpoint,
                 &remote_point,
@@ -334,9 +352,8 @@ mod tests {
             )
         });
         assert!(
-            legal.is_ok(),
-            "new-funding num-0 must still carry prior-era balance, got {:?}",
-            legal.err().map(|e| e.message().to_string())
+            over.is_err(),
+            "the double-counted 'push + carried' shape must refuse under the reported-entitlement convention"
         );
     }
 
