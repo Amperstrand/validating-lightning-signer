@@ -605,6 +605,7 @@ impl NodePaymentsFuzz {
         let sigs = vec![sig; info.offered_htlcs.len() + info.received_htlcs.len()];
         self.node.with_channel(&s.id, |chan| {
             chan.validate_holder_commitment_tx_phase2(
+                chan.setup.funding_outpoint,
                 s.hn,
                 2000,
                 view.holder_sat - FEE,
@@ -630,6 +631,7 @@ impl NodePaymentsFuzz {
         let info = view.info(false);
         self.node.with_channel(&s.id, |chan| {
             chan.sign_counterparty_commitment_tx_phase2(
+                chan.setup.funding_outpoint,
                 &s.point(s.cn),
                 s.cn,
                 2000,

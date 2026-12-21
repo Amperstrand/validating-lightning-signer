@@ -528,7 +528,10 @@ pub fn is_expected_lifecycle_status(status: &Status) -> bool {
             msg.contains("channel does not exist")
                 || msg.contains("no such channel")
                 || msg.contains("channel not ready")
-                || msg.contains("channel already ready with different setup"),
+                || msg.contains("channel already ready with different setup")
+                // Splice-era twin of the same precondition: a different
+                // setup on a ready channel outside the splice flow.
+                || msg.contains("incompatible splice setup"),
         Code::FailedPrecondition => msg.contains("too many channels"),
         _ => false,
     }
