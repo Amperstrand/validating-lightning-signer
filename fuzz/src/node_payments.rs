@@ -380,7 +380,9 @@ impl NodePaymentsFuzz {
                     }
                 }
             }
-            PaymentAction::Reveal { channel, payment } => self.reveal(cid(channel), pid(payment)),
+            PaymentAction::Reveal { channel, payment } => {
+                self.reveal(cid(channel), pid(payment))?;
+            }
             PaymentAction::AdvanceTime(step) => {
                 self.clock.set(
                     self.clock.now()
@@ -709,8 +711,11 @@ impl NodePaymentsFuzz {
                 }
             }
             // TODO(331): existing, uninvoiced routed payments may temporarily go out of
-            // balance while LDK removes an incoming HTLC before delivering the preimage.
-            if balance_bad && !(existing.is_some() && self.model.auth[p].is_none()) {
+            // balance while LDK removes an incoming HTLC before delivering the preimage,
+            // as long as total outgoing does not grow (#589).
+            let allow_existing_unbalanced = self.model.auth[p].is_none()
+                && existing.is_some_and(|payment| outgoing <= payment.outgoing.iter().sum::<u64>());
+            if balance_bad && !allow_existing_unbalanced {
                 reject = true;
             }
         }
@@ -834,71 +839,91 @@ impl NodePaymentsFuzz {
                 ))),
             };
         };
-        // TODO(598): Recompute payment deltas against current NodeState and counterparty view:
-        // revoke_previous_holder_commitment calls apply_payments without re-running
-        // validate_payments. Skip revoking if intervening actions (e.g. another channel's
-        // revocation, counterparty commit, or preimage reveal) would underflow excess_amount
-        // and panic in NodeState::apply_payments, so fuzzing can continue exploring deeper states.
-        let (relevant, flows, next_excess, _reject) = self.predict_commit(c, true, &pending);
-        let Some(next_excess) = next_excess else {
-            return Ok(false);
-        };
-        self.revoke_holder_raw(c)
+        let (relevant, flows, next_excess, reject) = self.predict_commit(c, true, &pending);
+        let before = reject.then(|| self.snapshot());
+        let result = self.revoke_holder_raw(c);
+        if reject {
+            return match result {
+                Err(status) if is_expected_policy_status(&status) => {
+                    assert_eq!(
+                        self.snapshot(),
+                        before.unwrap(),
+                        "rejected holder revocation changed signer state"
+                    );
+                    Ok(true)
+                }
+                other => Err(Status::internal(format!(
+                    "invalid pending holder revocation expected policy error, got {other:?}"
+                ))),
+            };
+        }
+        result
             .map_err(|s| Status::internal(format!("pending holder revocation rejected: {s:?}")))?;
         self.sessions[c].pending_holder = None;
-        self.apply_model_commit(c, true, pending, relevant, flows, next_excess);
+        self.apply_model_commit(
+            c,
+            true,
+            pending,
+            relevant,
+            flows,
+            next_excess.expect("predicted valid excess balance"),
+        );
         Ok(false)
     }
 
-    fn reveal(&mut self, c: usize, p: usize) {
-        // TODO(519): When TODO(331) has allowed an uninvoiced routed payment to go out of
-        // balance (outgoing > excess + incoming), htlc_fulfilled currently panics on
-        // checked_sub(outgoing). Skip revealing in that known-panic state so fuzzing can
-        // continue exploring deeper states until TODO(519) is converted to a checked error.
-        if self.model.auth[p].is_none() {
-            if let Some(tracked) = &self.model.payments[p] {
-                if tracked.preimage.is_none() {
+    fn reveal(&mut self, c: usize, p: usize) -> Result<(), Status> {
+        let next_excess = if self.model.auth[p].is_none() {
+            match &self.model.payments[p] {
+                Some(tracked) if tracked.preimage.is_none() => {
                     let incoming = tracked.incoming.iter().sum::<u64>();
                     let outgoing = tracked.outgoing.iter().sum::<u64>();
-                    if self
-                        .model
-                        .excess
-                        .checked_add(incoming)
-                        .and_then(|v| v.checked_sub(outgoing))
-                        .is_none()
-                    {
-                        return;
-                    }
+                    Some(
+                        self.model
+                            .excess
+                            .checked_add(incoming)
+                            .and_then(|v| v.checked_sub(outgoing)),
+                    )
                 }
+                _ => None,
             }
-        }
+        } else {
+            None
+        };
+        let reject = matches!(next_excess, Some(None));
+        let before = reject.then(|| self.snapshot());
         // Unknown preimages are legitimate no-ops. A known issued invoice may be fulfilled
         // without a routed-payment entry. A duplicate must not charge excess a second time.
-        self.node
-            .with_channel(&self.sessions[c].id, |chan| {
-                chan.htlcs_fulfilled(vec![PaymentPreimage(preimage(p))]);
-                Ok(())
-            })
-            .expect("preimage channel lookup");
+        let result = self.node.with_channel(&self.sessions[c].id, |chan| {
+            chan.htlcs_fulfilled(vec![PaymentPreimage(preimage(p))])
+        });
+        if reject {
+            return match result {
+                Err(status) if is_expected_policy_status(&status) => {
+                    assert_eq!(
+                        self.snapshot(),
+                        before.unwrap(),
+                        "rejected preimage reveal changed signer state"
+                    );
+                    Ok(())
+                }
+                other => Err(Status::internal(format!(
+                    "unbalanced preimage reveal expected policy error, got {other:?}"
+                ))),
+            };
+        }
+        result.map_err(|s| Status::internal(format!("valid preimage reveal rejected: {s:?}")))?;
         if let Some(issued) = &mut self.model.issued[p] {
             issued.fulfilled = true;
         }
         if let Some(tracked) = &mut self.model.payments[p] {
             if tracked.preimage.is_none() {
-                if self.model.auth[p].is_none() {
-                    let incoming = tracked.incoming.iter().sum::<u64>();
-                    let outgoing = tracked.outgoing.iter().sum::<u64>();
-                    self.model.excess = self
-                        .model
-                        .excess
-                        .checked_add(incoming)
-                        .unwrap()
-                        .checked_sub(outgoing)
-                        .expect("preimage must not overdraw virtual balance");
+                if let Some(Some(excess)) = next_excess {
+                    self.model.excess = excess;
                 }
                 tracked.preimage = Some(preimage(p));
             }
         }
+        Ok(())
     }
 
     fn heartbeat(&mut self) {
@@ -1573,7 +1598,30 @@ mod tests {
     }
 
     #[test]
-    fn reveal_skips_unbalanced_routed_payment_todo_519() {
+    fn reveal_rejects_unbalanced_routed_payment() {
+        use PaymentAction::*;
+        let mut h = NodePaymentsFuzz::new();
+        assert_eq!(
+            h.run_enforcing(vec![
+                AddHtlc { channel: 0, payment: 0, offered: false, amount: 3, cltv: 4 },
+                Commit { channel: 0, holder: true },
+                RevokeHolder { channel: 0 },
+                Commit { channel: 0, holder: false },
+                AddHtlc { channel: 1, payment: 0, offered: true, amount: 3, cltv: 0 },
+                Commit { channel: 1, holder: true },
+                RevokeHolder { channel: 1 },
+                RemoveHtlc { channel: 0, index: 0, offered: false, settle: false },
+                Commit { channel: 0, holder: true },
+                RevokeHolder { channel: 0 },
+                Reveal { channel: 1, payment: 0 },
+            ]),
+            RunOutcome::Completed
+        );
+        assert!(h.model.payments[0].as_ref().unwrap().preimage.is_none());
+    }
+
+    #[test]
+    fn uninvoiced_routed_payment_cannot_grow_while_unbalanced() {
         use PaymentAction::*;
         let mut h = NodePaymentsFuzz::new();
         assert_eq!(
@@ -1584,12 +1632,9 @@ mod tests {
                 Commit { channel: 0, holder: false },
                 AddHtlc { channel: 1, payment: 0, offered: true, amount: 3, cltv: 0 },
                 Commit { channel: 1, holder: true },
-                RevokeHolder { channel: 1 },
-                Reveal { channel: 1, payment: 0 },
             ]),
-            RunOutcome::Completed
+            RunOutcome::ExpectedPolicyError
         );
-        assert!(h.model.payments[0].as_ref().unwrap().preimage.is_none());
     }
 
     #[test]
@@ -1627,12 +1672,12 @@ mod tests {
     }
 
     #[test]
-    fn revoke_holder_skips_stale_excess_underflow() {
+    fn revoke_holder_rejects_stale_excess_underflow() {
         use PaymentAction::*;
         let mut h = NodePaymentsFuzz::new();
         // Stage an offered HTLC on channel 0 while preimage is unknown (no balance loss yet),
         // then reveal the preimage before revoking so the pending commitment would now reduce
-        // claimable balance below excess_amount (0). Guarding avoids the apply_payments panic.
+        // claimable balance below excess_amount (0). Revocation re-validates and rejects it.
         assert_eq!(
             h.run_enforcing(vec![
                 Authorize { payment: 0, kind: 0, amount: 3, variant: 0, validity: 0 },
@@ -1641,7 +1686,7 @@ mod tests {
                 Reveal { channel: 0, payment: 0 },
                 RevokeHolder { channel: 0 },
             ]),
-            RunOutcome::Completed
+            RunOutcome::ExpectedPolicyError
         );
         assert!(h.sessions[0].pending_holder.is_some());
         assert_eq!(h.sessions[0].hn, 1);

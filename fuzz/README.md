@@ -77,9 +77,9 @@ The reference ledger checks each channel's incoming minimum and outgoing maximum
 both commitment views, node-wide aggregation, authorization identity/amount, preimages and
 issued-invoice markers, excess balance, velocity buckets and cleanup. Known-valid scenarios
 must succeed, and predicted invalid commitments must return a policy error without changing
-signer state. Registration capacity/conflict/validity errors and velocity `Ok(false)` are
-checked per API and allow the sequence to continue. A predicted commitment rejection ends
-the sequence, preserving any earlier successful side updates. `BadBalance` probes an atomic
+signer state. Registration capacity/conflict/validity errors, velocity `Ok(false)`, and unbalanced preimage
+reveal rejections are checked per API and allow the sequence to continue. A predicted commitment
+or holder-revocation rejection ends the sequence, preserving any earlier successful side updates. `BadBalance` probes an atomic
 rejection using a temporary candidate and can continue. Unknown/duplicate preimages are
 checked as legitimate no-ops where appropriate.
 
@@ -87,10 +87,9 @@ The model respects current API behavior: repeated keysends keep the original amo
 capacity is checked before duplicate lookup; BOLT-11 issuance does not perform the BOLT-12
 validity checks; issued invoices can use an internal fulfillment marker instead of a real
 preimage. It also recognizes the existing `TODO(331)` workaround for temporary imbalance in
-uninvoiced routed payments, skips revealing a preimage when `TODO(519)` would panic
-on an unbalanced routed payment (`excess + incoming < outgoing`), and skips a deferred holder
-revocation when `TODO(598)` would underflow `excess_amount` in `apply_payments` (since
-`revoke_previous_holder_commitment` does not re-run `validate_payments`). CLTV extrema are
+uninvoiced routed payments when total outgoing does not grow (`#589`), verifies policy
+rejection when revealing a preimage on an unbalanced routed payment (`excess + incoming < outgoing`),
+and verifies policy rejection when a deferred holder revocation fails re-validation. CLTV extrema are
 accumulated and checked on subsequent validation.
 These are documented behaviors, not claims that every intended security property is enforced.
 
