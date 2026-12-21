@@ -14,6 +14,9 @@ These docs are organized to help developers understand what VLS is, how to integ
 | **[Get Started](./get-started/start-here.md)**    | Step-by-step integration guides for CLN, LDK, Docker setups               |
 | **[Security](./security/index.md)**     | Details on VLS policy engine, exploits it prevents, and implementation pitfalls |
 | **[Sequence Diagrams](./seq-diagrams/index.md)**  | Protocol sequence diagrams for VLS implementations              |
+| **[Architecture](./architecture/index.md)**  | Code-level architecture for contributors and maintainers |
+| **[Operations](./operations/index.md)**  | Configuring and deploying the `vlsd` daemon |
+| **[Contributing](./contributing/index.md)**  | New-contributor starter pack: mental model, crate map, first issues |
 
 ---
 

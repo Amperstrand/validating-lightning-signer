@@ -458,9 +458,23 @@ funding spend {} creates the current funding (splice): not tracking as close",
                     let spendable_htlc_indices = if htlc_indices.is_empty() {
                         Vec::new()
                     } else {
-                        provider.get_spendable_htlc_indices(&closing_tx, commitment_number).expect(
-                            "valid spendable HTLC indices for a decoded commitment transaction",
-                        )
+                        match provider.get_spendable_htlc_indices(&closing_tx, commitment_number)
+                        {
+                            Ok(indices) => indices,
+                            Err(e) => {
+                                // We could not determine which HTLCs we can claim. Rather than
+                                // fail the whole block (and risk a crash loop on re-delivery),
+                                // track all decoded HTLC outputs so we continue to monitor them.
+                                // Maybe a little over inclusion but safer.
+                                // (Upstream ef931679; kept over the old expect() panic.)
+                                warn!(
+                                    "{} failed to determine spendable HTLC indices: {} (tracking all decoded HTLC outputs)",
+                                    decode_state.state.channel_id(),
+                                    e
+                                );
+                                htlc_indices.clone()
+                            }
+                        }
                     };
                     debug!(
                         "our_output_index: {:?}, htlc_indices: {:?}, spendable_htlc_indices: {:?}",
@@ -557,6 +571,13 @@ impl State {
         // - mutual closed
         // - unilateral closed, and our output, as well as all HTLCs were swept
         // and, the last confirmation is buried
+        //
+        // Additionally (fallback):
+        // - we swept our to-us output, and at least MAX_CLOSING_DEPTH blocks have
+        //   passed since -- even if some second-level HTLC outputs are still tracked
+        //   (and may never be swept by us, e.g. the peer's refund output).
+        //   This guards against channels that would otherwise never become done,
+        //   keeping them counted against MAX_CHANNELS forever.
 
         if self.deep_enough_and_saw_node_forget(self.funding_double_spent_height, MIN_DEPTH) {
             debug!(
@@ -574,6 +595,15 @@ impl State {
 
         if self.deep_enough_and_saw_node_forget(self.closing_swept_height, MIN_DEPTH) {
             debug!("{} is_done because closing swept {} blocks ago", self.channel_id(), MIN_DEPTH);
+            return true;
+        }
+
+        if self.deep_enough_and_saw_node_forget(self.our_output_swept_height, MAX_CLOSING_DEPTH) {
+            debug!(
+                "{} is_done because our output swept {} blocks ago (fallback)",
+                self.channel_id(),
+                MAX_CLOSING_DEPTH
+            );
             return true;
         }
 
@@ -1828,6 +1858,202 @@ mod tests {
     }
 
     #[test]
+    fn test_unilateral_cp_close_spendable_indices_error_tracks_all_htlcs() {
+        let block_hash = BlockHash::all_zeros();
+        let (node, channel_id, monitor, _funding_txid) = setup_funded_channel();
+
+        let payment_hashes = make_test_payment_hashes(2);
+        let (_, hash_1) = payment_hashes[0];
+        let (_, hash_2) = payment_hashes[1];
+        let offered_htlcs = vec![make_htlc(hash_1, 500, 100)];
+        let received_htlcs = vec![make_htlc(hash_2, 600, 150)];
+
+        let commit_num = 23;
+        let feerate_per_kw = 1000;
+        let to_holder = 100000;
+        let to_cp = 200000;
+
+        let htlcs = Channel::htlcs_info2_to_oic(&offered_htlcs, &received_htlcs);
+
+        let closing_commitment_tx = node
+            .with_channel(&channel_id, |chan| {
+                let per_commitment_point = make_test_pubkey(12);
+                chan.set_next_counterparty_commit_num_for_testing(
+                    commit_num + 1,
+                    per_commitment_point.clone(),
+                );
+
+                Ok(chan.make_counterparty_commitment_tx(
+                    &per_commitment_point,
+                    commit_num,
+                    feerate_per_kw,
+                    to_holder,
+                    to_cp,
+                    htlcs.clone(),
+                ))
+            })
+            .expect("make_counterparty_commitment_tx failed");
+
+        let closing_tx = closing_commitment_tx.trust().built_transaction().transaction.clone();
+        let (closing_txid, _, _, htlc_output_indices) =
+            extract_tx_info(&closing_tx, to_holder, to_cp, &htlcs);
+        assert!(!htlc_output_indices.is_empty());
+
+        // The channel has no commitment info for this transaction, so determining
+        // spendable HTLCs fails.
+        assert!(monitor
+            .commitment_point_provider
+            .get_spendable_htlc_indices(&closing_tx, commit_num)
+            .is_err());
+
+        // Decoding the block must not panic and should conservatively track all
+        // HTLC outputs.
+        monitor.on_add_block(&[closing_tx], &block_hash);
+
+        let state = monitor.get_state();
+        let closing_outpoints = state.closing_outpoints.as_ref().unwrap();
+
+        assert_eq!(closing_outpoints.htlc_outputs.len(), htlc_output_indices.len());
+        for htlc_output_index in htlc_output_indices {
+            let htlc_outpoint = OutPoint { txid: closing_txid, vout: htlc_output_index };
+            assert!(closing_outpoints.includes_htlc_output(&htlc_outpoint));
+        }
+    }
+
+    #[test]
+    fn test_unilateral_cp_close_previous_counterparty_commitment() {
+        let block_hash = BlockHash::all_zeros();
+        let (node, channel_id, monitor, _funding_txid) = setup_funded_channel();
+
+        let payment_hashes = make_test_payment_hashes(2);
+        let (_, hash_1) = payment_hashes[0];
+        let (_, hash_2) = payment_hashes[1];
+        let offered_htlcs = Vec::new();
+        let received_htlcs = vec![make_htlc(hash_1, 500, 100), make_htlc(hash_2, 600, 150)];
+
+        let commit_num = 23;
+        let feerate_per_kw = 1000;
+        let to_holder = 100000;
+        let to_cp = 200000;
+
+        let htlcs = Channel::htlcs_info2_to_oic(&offered_htlcs, &received_htlcs);
+        let previous_counterparty_point = make_test_pubkey(12);
+
+        let closing_commitment_tx = node
+            .with_channel(&channel_id, |chan| {
+                let info2 = chan.build_counterparty_commitment_info(
+                    to_holder,
+                    to_cp,
+                    offered_htlcs.clone(),
+                    received_htlcs.clone(),
+                    feerate_per_kw,
+                )?;
+                chan.set_next_counterparty_commit_num_for_testing(
+                    commit_num + 2,
+                    make_test_pubkey(13),
+                );
+                chan.enforcement_state.previous_counterparty_point =
+                    Some(previous_counterparty_point.clone());
+                chan.enforcement_state.previous_counterparty_commit_info = Some(info2);
+
+                Ok(chan.make_counterparty_commitment_tx(
+                    &previous_counterparty_point,
+                    commit_num,
+                    feerate_per_kw,
+                    to_holder,
+                    to_cp,
+                    htlcs.clone(),
+                ))
+            })
+            .expect("make_counterparty_commitment_tx failed");
+
+        let closing_tx = closing_commitment_tx.trust().built_transaction().transaction.clone();
+        let (closing_txid, _, _, htlc_output_indices) =
+            extract_tx_info(&closing_tx, to_holder, to_cp, &htlcs);
+        assert_eq!(htlc_output_indices.len(), 2);
+
+        // `commit_num` is the previous counterparty commitment, so the point
+        // must be resolved from `previous_counterparty_point` rather than the
+        // current point or secret storage.
+        let spendable_indices = node
+            .with_channel(&channel_id, |chan| {
+                chan.get_spendable_htlc_indices(&closing_tx, commit_num)
+            })
+            .expect("spendable indices");
+        assert_eq!(spendable_indices.len(), 2);
+
+        monitor.on_add_block(&[closing_tx], &block_hash);
+
+        let state = monitor.get_state();
+        let closing_outpoints = state.closing_outpoints.as_ref().unwrap();
+        assert_eq!(closing_outpoints.htlc_outputs.len(), spendable_indices.len());
+        for htlc_output_index in spendable_indices {
+            let htlc_outpoint = OutPoint { txid: closing_txid, vout: htlc_output_index };
+            assert!(closing_outpoints.includes_htlc_output(&htlc_outpoint));
+        }
+    }
+
+    #[test]
+    fn test_get_spendable_htlc_indices_missing_counterparty_point() {
+        let (node, channel_id, _monitor, _funding_txid) = setup_funded_channel();
+
+        let payment_hashes = make_test_payment_hashes(1);
+        let (_, hash) = payment_hashes[0];
+        let offered_htlcs = Vec::new();
+        let received_htlcs = vec![make_htlc(hash, 600, 150)];
+
+        let commit_num = 23;
+        let feerate_per_kw = 1000;
+        let to_holder = 100000;
+        let to_cp = 200000;
+
+        let htlcs = Channel::htlcs_info2_to_oic(&offered_htlcs, &received_htlcs);
+        let counterparty_point = make_test_pubkey(12);
+
+        let closing_commitment_tx = node
+            .with_channel(&channel_id, |chan| {
+                let info2 = chan.build_counterparty_commitment_info(
+                    to_holder,
+                    to_cp,
+                    offered_htlcs.clone(),
+                    received_htlcs.clone(),
+                    feerate_per_kw,
+                )?;
+                chan.set_next_counterparty_commit_num_for_testing(
+                    commit_num + 1,
+                    counterparty_point.clone(),
+                );
+                chan.enforcement_state.current_counterparty_commit_info = Some(info2);
+
+                Ok(chan.make_counterparty_commitment_tx(
+                    &counterparty_point,
+                    commit_num,
+                    feerate_per_kw,
+                    to_holder,
+                    to_cp,
+                    htlcs.clone(),
+                ))
+            })
+            .expect("make_counterparty_commitment_tx failed");
+        let closing_tx = closing_commitment_tx.trust().built_transaction().transaction.clone();
+
+        // Commitment info is available, so identification succeeds, but the
+        // point needed to derive HTLC scripts is missing.
+        node.with_channel(&channel_id, |chan| {
+            chan.enforcement_state.current_counterparty_point = None;
+            Ok(())
+        })
+        .expect("clear point");
+
+        let status = node
+            .with_channel(&channel_id, |chan| {
+                chan.get_spendable_htlc_indices(&closing_tx, commit_num)
+            })
+            .expect_err("expected missing counterparty point error");
+        assert!(status.message().contains("counterparty commitment point not available"));
+    }
+
+    #[test]
     fn test_unilateral_cp_and_htlcs_backward_change() {
         let block_hash = BlockHash::all_zeros();
         let (node, channel_id, monitor, _funding_txid) = setup_funded_channel();
@@ -2237,6 +2463,37 @@ mod tests {
             state.saw_forget_channel = true;
         }
         assert!(base2.is_done());
+
+        // Fallback: our to-us output swept, but a tracked second-level HTLC output
+        // was never swept (closing_swept_height stays None). After
+        // MAX_CLOSING_DEPTH blocks the channel must still become done so it isn't
+        // held against MAX_CHANNELS forever.
+        let base3 = ChainMonitorBase::new(outpoint, MAX_CLOSING_DEPTH + 10, &chan_id);
+        {
+            let mut state = base3.get_state();
+            state.our_output_swept_height = Some(10);
+            state.saw_forget_channel = true;
+        }
+        assert!(base3.is_done());
+
+        // Not done until the forget_channel message has been seen, even though
+        // our output was swept long ago.
+        let base4 = ChainMonitorBase::new(outpoint, MAX_CLOSING_DEPTH + 10, &chan_id);
+        {
+            let mut state = base4.get_state();
+            state.our_output_swept_height = Some(10);
+        }
+        assert!(!base4.is_done());
+
+        // And not done if our output swept less than MAX_CLOSING_DEPTH blocks ago.
+        // height 2100, swept at 2000 => depth 101 < MAX_CLOSING_DEPTH (2016)
+        let base5 = ChainMonitorBase::new(outpoint, MAX_CLOSING_DEPTH + 84, &chan_id);
+        {
+            let mut state = base5.get_state();
+            state.our_output_swept_height = Some(2000);
+            state.saw_forget_channel = true;
+        }
+        assert!(!base5.is_done());
     }
 
     #[test]

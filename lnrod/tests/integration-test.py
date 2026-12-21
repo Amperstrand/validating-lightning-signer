@@ -19,6 +19,11 @@ import decimal
 import grpc
 from retrying import retry
 
+from recovery_test_utils import (
+    confirmed_htlc_txids,
+    prepared_htlc_txids,
+    recover_after_htlc_expiry,
+)
 from admin_pb2_grpc import AdminStub
 from admin_pb2 import (
     ChannelCloseRequest, ChannelNewRequest, HoldPaymentsRequest, InvoiceNewRequest, Payment,
@@ -425,25 +430,6 @@ def run(disaster_recovery_block_explorer, existing_bitcoin_rpc):
                 raise AssertionError(f'could not find HTLC recovery summary in {log_path}')
             return matches
 
-        def assert_timeout_recovery_prepared_htlc_txs(*log_paths):
-            max_prepared = 0
-            summaries = []
-            for log_path in log_paths:
-                matches = prepared_htlc_counts(log_path)
-                prepared = max(count for count, _ in matches)
-                current_htlcs = max(htlcs for _, htlcs in matches)
-                max_prepared = max(max_prepared, prepared)
-                summaries.append((log_path, prepared, current_htlcs))
-            if max_prepared == 0:
-                details = ', '.join(
-                    f'{path}: prepared={prepared}, current_holder_commitment_htlcs={current_htlcs}'
-                    for path, prepared, current_htlcs in summaries
-                )
-                raise AssertionError(
-                    'recovery never prepared an HTLC-timeout transaction; '
-                    f'{details}'
-                )
-
         print('Closing alice - bob')
         alice_channel = alice.ChannelList(Void()).channels[0]
         alice.ChannelClose(ChannelCloseRequest(channel_id=alice_channel.channel_id))
@@ -492,25 +478,33 @@ def run(disaster_recovery_block_explorer, existing_bitcoin_rpc):
             run_recovery(recover_args, input_utxo, f'{OUTPUT_DIR}/recover1.log')
 
             print('Sweep at charlie')
-            btc.mine(145)
-            # wait for Charlie to see the mined blocks
-            time.sleep(5)
+            initial_log_path = f'{OUTPUT_DIR}/recover1.log'
+            with open(initial_log_path) as log:
+                initial_log = log.read()
+            initially_prepared_txids = prepared_htlc_txids(initial_log)
+            initially_confirmed_txids = confirmed_htlc_txids(initial_log)
 
-            # Reuse the same fee UTXO description so bitcoind recovery can
-            # reconstruct the holder HTLC transaction ids once the CLTV has
-            # expired. This pass broadcasts the HTLC-timeout transactions.
-            run_recovery(recover_args, input_utxo, f'{OUTPUT_DIR}/recover2.log')
+            def recover_pass(pass_number):
+                log_path = f'{OUTPUT_DIR}/recover{pass_number}.log'
+                run_recovery(recover_args, input_utxo, log_path)
+                prepared = max(count for count, _ in prepared_htlc_counts(log_path))
+                with open(log_path) as log:
+                    contents = log.read()
+                broadcast_txids = confirmed_htlc_txids(contents)
+                print(f'Recovery pass {pass_number}: '
+                      f'prepared {prepared} HTLC timeouts; '
+                      f'broadcast/on-chain txids this pass: {len(broadcast_txids)}')
+                return prepared_htlc_txids(contents), broadcast_txids
 
-            # The timeout transactions themselves need confirmations before
-            # their delayed outputs become sweepable (to_self_delay = 144 blocks),
-            # so run one more pass after they have matured enough for sweeping.
-            btc.mine(150)
-            time.sleep(5)
-            run_recovery(recover_args, input_utxo, f'{OUTPUT_DIR}/recover3.log')
-            assert_timeout_recovery_prepared_htlc_txs(
-                f'{OUTPUT_DIR}/recover1.log',
-                f'{OUTPUT_DIR}/recover2.log',
-                f'{OUTPUT_DIR}/recover3.log',
+            # Each payment can have a different CLTV expiry. A fixed number
+            # of passes can broadcast late timeouts on the final pass, leaving
+            # their delayed outputs unswept forever while wait_received mines.
+            recover_after_htlc_expiry(
+                btc.mine,
+                recover_pass,
+                NUM_HTLC_HOLD_PAYMENTS,
+                initially_prepared_txids=initially_prepared_txids,
+                initially_confirmed_txids=initially_confirmed_txids,
             )
             print('Swept at charlie')
         else:

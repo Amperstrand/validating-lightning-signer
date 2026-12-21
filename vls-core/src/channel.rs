@@ -716,7 +716,9 @@ impl Channel {
         let next_commit_num = state.next_counterparty_commit_num;
 
         // we can supply the counterparty's commitment point for the following cases:
-        // - the commitment number is the current or previous one the counterparty signed (we received the point)
+        // - the commitment number is the current or previous one the counterparty signed (we received the point):
+        //     num == next - 1 -> current_counterparty_point
+        //     num == next - 2 -> previous_counterparty_point
         // - the commitment number is older than that (the commitment was revoked and we received the secret)
 
         if next_commit_num < commitment_number + 1 {
@@ -726,7 +728,7 @@ impl Channel {
             None
         } else if next_commit_num == commitment_number + 1 {
             state.current_counterparty_point
-        } else if next_commit_num == commitment_number {
+        } else if next_commit_num == commitment_number + 2 {
             state.previous_counterparty_point
         } else if let Some(secrets) = state.counterparty_secrets.as_ref() {
             let secret = secrets.get_secret(INITIAL_COMMITMENT_NUMBER - commitment_number);
@@ -1355,6 +1357,10 @@ impl Channel {
     ///
     /// The node should have persisted this state change first, because we cannot
     /// safely roll back a revocation.
+    ///
+    /// The payments are validated again, because node state may have changed since
+    /// validation. If they no longer pass, this returns a policy error without changing
+    /// state, and the node should treat it as fatal for the channel and force-close.
     pub fn revoke_previous_holder_commitment(
         &mut self,
         new_current_commitment_number: u64,
@@ -1387,22 +1393,36 @@ impl Channel {
             return Ok((holder_commitment_point, None));
         }
 
-        // checked above
-        let (info2, sigs) = self.enforcement_state.next_holder_commit_info.take().unwrap();
-        let incoming_payment_summary =
-            self.enforcement_state.incoming_payments_summary(Some(&info2), None);
-        let outgoing_payment_summary = self.enforcement_state.payments_summary(Some(&info2), None);
-
         let node = self.get_node();
         let mut state = node.get_state();
 
+        // checked above
+        let (info2, _) = self.enforcement_state.next_holder_commit_info.as_ref().unwrap();
+        let incoming_payment_summary =
+            self.enforcement_state.incoming_payments_summary(Some(info2), None);
+        let outgoing_payment_summary = self.enforcement_state.payments_summary(Some(info2), None);
         let delta = self.enforcement_state.claimable_balances(
             &*state,
-            Some(&info2),
+            Some(info2),
             None,
             &self.setup,
             self.prev_setup.as_ref(),
         )?;
+
+        // Node state may have changed since validate_holder_commitment_tx, so validate
+        // again before changing any state or releasing the revocation secret.
+        // (Upstream 66d5c56f; kept with the era-aware claimable valuation
+        // that the splice window requires.)
+        state.validate_payments(
+            &self.id0,
+            &incoming_payment_summary,
+            &outgoing_payment_summary,
+            &delta,
+            validator.clone(),
+        )?;
+
+        // checked above
+        let (info2, sigs) = self.enforcement_state.next_holder_commit_info.take().unwrap();
 
         let (next_holder_commitment_point, maybe_old_secret) = self
             .advance_holder_commitment_state(
@@ -3901,10 +3921,11 @@ impl Channel {
     /// Mark any in-flight payments (outgoing HTLCs) on this channel with the
     /// given preimage as filled.
     /// Any such payments adjust our expected balance downwards.
-    pub fn htlcs_fulfilled(&mut self, preimages: Vec<PaymentPreimage>) {
+    pub fn htlcs_fulfilled(&mut self, preimages: Vec<PaymentPreimage>) -> Result<(), Status> {
         let validator = self.validator();
         let node = self.get_node();
-        node.htlcs_fulfilled(&self.id0, preimages, validator);
+        node.htlcs_fulfilled(&self.id0, preimages, validator)?;
+        Ok(())
     }
 
     fn dummy_sig() -> Signature {
@@ -3924,11 +3945,14 @@ impl Channel {
         let (is_counterparty_tx, info) = self.get_commitment_info(tx, commitment_number)?;
 
         let per_commitment_point = if is_counterparty_tx {
-            // Safe to unwrap: get_commitment_info above already validated the commitment_number
-            // so point must exist unless state is inconsistent.
-            self.get_counterparty_commitment_point(commitment_number).unwrap()
+            self.get_counterparty_commitment_point(commitment_number).ok_or_else(|| {
+                internal_error(format!(
+                    "counterparty commitment point not available for commitment number {}",
+                    commitment_number
+                ))
+            })?
         } else {
-            self.get_per_commitment_point(commitment_number).unwrap()
+            self.get_per_commitment_point(commitment_number)?
         };
 
         let txkeys = if is_counterparty_tx {

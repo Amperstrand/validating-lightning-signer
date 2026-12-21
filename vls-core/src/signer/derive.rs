@@ -59,7 +59,8 @@ impl NativeKeyDerive {
 impl KeyDerive for NativeKeyDerive {
     fn master_key(&self, seed: &[u8]) -> Xpriv {
         let master_seed = hkdf_sha256(seed, "bip32 seed".as_bytes(), &[]);
-        Xpriv::new_master(self.network, &master_seed).expect("Your RNG is busted")
+        Xpriv::new_master(self.network, &master_seed)
+            .expect("master seed should be valid BIP32 root seed")
     }
 
     fn node_keys(
@@ -115,7 +116,8 @@ pub struct LdkKeyDerive {
 
 impl KeyDerive for LdkKeyDerive {
     fn master_key(&self, seed: &[u8]) -> Xpriv {
-        Xpriv::new_master(self.network, &seed).expect("Your RNG is busted")
+        Xpriv::new_master(self.network, &seed)
+            .expect("BIP32 master key derivation from seed should produce a valid key")
     }
 
     fn node_keys(
@@ -126,7 +128,7 @@ impl KeyDerive for LdkKeyDerive {
         let master = self.master_key(seed);
         let node_secret_key = master
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(0).unwrap()])
-            .expect("Your RNG is busted")
+            .expect("node secret key derivation at m/0' should succeed")
             .private_key;
         let node_id = PublicKey::from_secret_key(&secp_ctx, &node_secret_key);
         (node_id, node_secret_key)
@@ -141,14 +143,14 @@ impl KeyDerive for LdkKeyDerive {
         secp_ctx: &Secp256k1<secp256k1::All>,
     ) -> (SecretKey, SecretKey, SecretKey, SecretKey, SecretKey, [u8; 32]) {
         let chan_id = byte_utils::slice_to_be64(&keys_id[0..8]);
-        assert!(chan_id <= core::u32::MAX as u64); // Otherwise the params field wasn't created by us
+        assert!(chan_id <= u32::MAX as u64); // Otherwise the params field wasn't created by us
         let mut unique_start = Sha256::engine();
         unique_start.input(keys_id);
         unique_start.input(seed);
 
         let channel_master_key = master_key
             .derive_priv(&secp_ctx, &[ChildNumber::from_hardened_idx(3).unwrap()])
-            .expect("Your RNG is busted");
+            .expect("channel master key derivation at m/3' should succeed");
 
         // We only seriously intend to rely on the channel_master_key for true secure
         // entropy, everything else just ensures uniqueness. We rely on the unique_start (ie
@@ -156,9 +158,10 @@ impl KeyDerive for LdkKeyDerive {
         let child_privkey = channel_master_key
             .derive_priv(
                 secp_ctx,
-                &[ChildNumber::from_hardened_idx(chan_id as u32).expect("key space exhausted")],
+                &[ChildNumber::from_hardened_idx(chan_id as u32)
+                    .expect("LdkKeyDerive::keys_id should have cleared bit 31")],
             )
-            .expect("Your RNG is busted");
+            .expect("master key should have depth 0, leaving room for one child derivation");
         unique_start.input(child_privkey.private_key.as_ref());
 
         let channel_seed = Sha256::from_engine(unique_start).to_byte_array();
@@ -215,7 +218,8 @@ pub struct LndKeyDerive {
 
 impl KeyDerive for LndKeyDerive {
     fn master_key(&self, seed: &[u8]) -> Xpriv {
-        Xpriv::new_master(self.network, seed).expect("Your RNG is busted")
+        Xpriv::new_master(self.network, seed)
+            .expect("BIP32 master key derivation from seed should produce a valid key")
     }
 
     fn node_keys(

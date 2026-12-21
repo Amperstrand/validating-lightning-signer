@@ -50,8 +50,12 @@ mod tests {
             let to_broadcaster = 1_979_997;
             let to_countersignatory = 1_000_000;
 
-            // provide all secrets so that we don't worry about secret chaining
-            for idx in 0..REV_COMMIT_NUM {
+            // Provide the revoked commitments' secrets so that we don't worry
+            // about secret chaining. The previous and current commitments' secrets
+            // are deliberately not stored so that their points must be resolved
+            // from `previous_counterparty_point` and `current_counterparty_point`
+            // rather than the stored-secret fallback.
+            for idx in 0..REV_COMMIT_NUM - 2 {
                 let (_, secret) = make_per_commitment(idx);
                 let secrets = chan.enforcement_state.counterparty_secrets.as_mut().unwrap();
                 secrets
@@ -63,23 +67,47 @@ mod tests {
                 make_per_commitment(REV_COMMIT_NUM);
 
             chan.enforcement_state.set_next_counterparty_revoke_num_for_testing(REV_COMMIT_NUM - 1);
-            chan.enforcement_state.set_next_counterparty_commit_num_for_testing(
-                REV_COMMIT_NUM,
-                remote_percommit_point,
-            );
 
-            // check cp points from 0 to REV_COMMIT_NUM
-            for idx in 0..REV_COMMIT_NUM - 1 {
+            // Establish a consistent enforcement state. The invariant (see
+            // EnforcementState and the production sign path) is that
+            // `current_counterparty_point` is the point at index
+            // `next_counterparty_commit_num - 1` and `previous_counterparty_point`
+            // at index `next_counterparty_commit_num - 2`. So with
+            // next_counterparty_commit_num = REV_COMMIT_NUM, the current point is
+            // commitment REV_COMMIT_NUM - 1 and the previous is REV_COMMIT_NUM - 2.
+            chan.enforcement_state.next_counterparty_commit_num = REV_COMMIT_NUM;
+            chan.enforcement_state.current_counterparty_point =
+                Some(make_per_commitment(REV_COMMIT_NUM - 1).0);
+            chan.enforcement_state.previous_counterparty_point =
+                Some(make_per_commitment(REV_COMMIT_NUM - 2).0);
+
+            // Commitments older than the previous one are resolved from stored secrets.
+            for idx in 0..REV_COMMIT_NUM - 2 {
                 let (expected_point, _) = make_per_commitment(idx);
                 let point = chan.get_counterparty_commitment_point(idx);
                 assert_eq!(point, Some(expected_point), "idx={}", idx);
             }
 
-            assert!(chan.get_counterparty_commitment_point(REV_COMMIT_NUM).is_none());
+            // The previous commitment is resolved from `previous_counterparty_point`
+            // rather than the stored-secret fallback, and the current one from
+            // `current_counterparty_point`.
+            assert_eq!(
+                chan.get_counterparty_commitment_point(REV_COMMIT_NUM - 2),
+                Some(make_per_commitment(REV_COMMIT_NUM - 2).0)
+            );
+            assert_eq!(
+                chan.get_counterparty_commitment_point(REV_COMMIT_NUM - 1),
+                Some(make_per_commitment(REV_COMMIT_NUM - 1).0)
+            );
 
-            // commit 21: revoked
-            // commit 22: current  <- next revoke
-            // commit 23: next     <- next commit
+            // The next commitment (and anything beyond) is not known yet.
+            assert!(chan.get_counterparty_commitment_point(REV_COMMIT_NUM).is_none());
+            assert!(chan.get_counterparty_commitment_point(REV_COMMIT_NUM + 1).is_none());
+
+            // 0..=REV_COMMIT_NUM-3 (20): revoked        <- resolved from stored secrets
+            // REV_COMMIT_NUM-2 (21): previous           <- next revoke candidate
+            // REV_COMMIT_NUM-1 (22): current
+            // REV_COMMIT_NUM   (23): next / future
 
             let parameters = channel_parameters.as_counterparty_broadcastable();
             let keys = chan.make_counterparty_tx_keys(&remote_percommit_point);

@@ -83,8 +83,6 @@ pub fn get_p2wpkh_redeemscript(key: &PublicKey) -> ScriptBuf {
 
 #[cfg(test)]
 mod tests {
-    use core::{i16, i32, i8, u16, u8};
-
     use bitcoin::blockdata::script::Builder;
 
     use super::*;

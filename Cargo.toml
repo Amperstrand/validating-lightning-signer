@@ -35,7 +35,7 @@ rust-version = "1.85.0"
 tonic = { version = "0.12.0", default-features = false }
 tower = { version = "0.4.0" }
 prost = { version = "0.13.0" }
-env_logger = { version = ">=0.9,<0.12" }
+env_logger = { version = ">=0.9, <0.12" }
 clap = { version = "4.0.0", features = ["derive"] }
 txoo = { version = "0.10.0", default-features = false }
 txoo-bitcoind-client = { version = "0.10.0", default-features = false }
@@ -53,7 +53,7 @@ url = "2.3"
 proc-macro2 = "1.0"
 quote = "1.0"
 bitcoin = { version = "0.32.0", default-features = false }
-bitcoin-consensus-derive = "0.2.1"
+bitcoin-consensus-derive = "0.2.2"
 mockall = "0.13.1"
 
 [patch.crates-io]

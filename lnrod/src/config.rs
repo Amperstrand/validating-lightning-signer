@@ -105,9 +105,9 @@ impl Into<ChannelHandshakeLimits> for ConfigLimitCoinChannel {
         ChannelHandshakeLimits {
             min_funding_satoshis: self.min_funding_sat.unwrap_or(0),
             max_funding_satoshis: (1 << 24) - 1,
-            max_htlc_minimum_msat: self.max_htlc_minimum_msat.unwrap_or(u64::max_value()),
+            max_htlc_minimum_msat: self.max_htlc_minimum_msat.unwrap_or(u64::MAX),
             min_max_htlc_value_in_flight_msat: self.min_max_htlc_value_in_flight_msat.unwrap_or(0),
-            max_channel_reserve_satoshis: self.max_channel_reserve_sat.unwrap_or(u64::max_value()),
+            max_channel_reserve_satoshis: self.max_channel_reserve_sat.unwrap_or(u64::MAX),
             min_max_accepted_htlcs: self.min_max_accepted_htlcs.unwrap_or(0),
             max_minimum_depth: self.max_minimum_depth.unwrap_or(144),
             trust_own_funding_0conf: false,

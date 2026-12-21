@@ -1501,6 +1501,8 @@ impl EnforcementState {
 }
 
 /// Claimable balance before and after a new commitment tx, in satoshi
+///
+/// BalanceDelta(current_claimable_balance, new_claimable_balance)
 pub struct BalanceDelta(pub u64, pub u64);
 
 impl Default for BalanceDelta {

@@ -265,8 +265,13 @@ impl SpendableKeysInterface for KeysManager {
             change_destination_script,
             feerate_sat_per_1000_weight,
         )?;
-        let witnesses = self.client.sign_onchain_tx(&tx, descriptors);
-        assert_eq!(witnesses.len(), tx.input.len());
+        let witnesses = self
+            .client
+            .sign_onchain_tx(&tx, descriptors)
+            .map_err(|_| anyhow::anyhow!("failed to sign onchain tx"))?;
+        if witnesses.len() != tx.input.len() {
+            return Err(anyhow::anyhow!("witness count mismatch"));
+        }
         for (idx, w) in witnesses.into_iter().enumerate() {
             tx.input[idx].witness = Witness::from_slice(&w);
         }

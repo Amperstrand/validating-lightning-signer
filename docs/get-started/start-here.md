@@ -35,7 +35,7 @@ You can start in two ways — by choosing based on **your goal**, or based on **
 
 - ✅ **I’m a business or app developer who just wants a secure Lightning setup without deep infrastructure work**  
   → Use a **hosted non-custodial provider** powered by VLS:  
-  👉 [Greenlight by Blockstream](https://blockstream.com/lightning/greenlight/) or [Breez SDK](https://breez.technology/)
+  👉 [Greenlight by Blockstream](https://blockstream.com/lightning/greenlight/)
 
 - 🛠️ **I want to control my own Lightning node, but don’t want to build everything from scratch**  
   → Use [CLN + VLS](./cln-vls.md) — secure and flexible, without full custom integration.

@@ -351,6 +351,8 @@ mod tests {
             let entry = ChannelEntry {
                 channel_value_satoshis: 0,
                 channel_setup: None,
+                prev_setup: None,
+                prev_prev_setup: None,
                 id: None,
                 enforcement_state: lightning_signer::policy::validator::EnforcementState::new(0),
                 blockheight: Some(stub.blockheight),

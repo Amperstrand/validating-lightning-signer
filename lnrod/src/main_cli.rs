@@ -6,8 +6,8 @@ use lnrod::log_utils::{parse_log_level_filter, ConsoleLogger, LOG_LEVEL_FILTER_N
 
 fn make_node_subapp() -> App<'static> {
     App::new("node")
-        .help("control a node")
-        .subcommand(App::new("info").help("Get node information"))
+        .about("control a node")
+        .subcommand(App::new("info").about("Get node information"))
 }
 
 fn node_subcommand(cli: &CLI, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
@@ -24,11 +24,11 @@ fn node_subcommand(cli: &CLI, matches: &ArgMatches) -> Result<(), Box<dyn std::e
 
 fn make_channel_subapp() -> App<'static> {
     App::new("channel")
-        .help("control channels")
-        .subcommand(App::new("list").help("List channels"))
+        .about("control channels")
+        .subcommand(App::new("list").about("List channels"))
         .subcommand(
             App::new("new")
-                .help("New channel")
+                .about("New channel")
                 .arg(
                     Arg::new("nodeid")
                         .help("node ID in hex")
@@ -51,7 +51,7 @@ fn make_channel_subapp() -> App<'static> {
         )
         .subcommand(
             App::new("close")
-                .help("Close or force-close a channel")
+                .about("Close or force-close a channel")
                 .arg(
                     Arg::new("channelid")
                         .help("channel ID in hex")
@@ -91,11 +91,11 @@ fn channel_subcommand(cli: &CLI, matches: &ArgMatches) -> Result<(), Box<dyn std
 
 fn make_peer_subapp() -> App<'static> {
     App::new("peer")
-        .help("control peer connections")
-        .subcommand(App::new("list").help("List peers"))
+        .about("control peer connections")
+        .subcommand(App::new("list").about("List peers"))
         .subcommand(
             App::new("connect")
-                .help("Connect to peer")
+                .about("Connect to peer")
                 .arg(Arg::new("nodeid").help("node ID in hex").required(true))
                 .arg(
                     Arg::new("address")
@@ -133,8 +133,8 @@ fn peer_subcommand(cli: &CLI, matches: &ArgMatches) -> Result<(), Box<dyn std::e
 }
 
 fn make_invoice_subapp() -> App<'static> {
-    App::new("invoice").help("control invoices").subcommand(
-        App::new("new").help("Create invoice").arg(
+    App::new("invoice").about("control invoices").subcommand(
+        App::new("new").about("Create invoice").arg(
             Arg::new("value")
                 .help("value in millisats")
                 .required(true)
@@ -161,19 +161,19 @@ fn invoice_subcommand(cli: &CLI, matches: &ArgMatches) -> Result<(), Box<dyn std
 
 fn make_payment_subapp() -> App<'static> {
     App::new("payment")
-        .help("control payments")
+        .about("control payments")
         .subcommand(
             App::new("send")
-                .help("Pay invoice")
+                .about("Pay invoice")
                 .arg(Arg::new("invoice").help("serialized invoice").required(true)),
         )
         .subcommand(
             App::new("keysend")
-                .help("Pay to node_id")
+                .about("Pay to node_id")
                 .arg(Arg::new("nodeid").help("the node ID").required(true))
                 .arg(Arg::new("value").help("the amount in milli sat").required(true)),
         )
-        .subcommand(App::new("list").help("List incoming and outgoing payments"))
+        .subcommand(App::new("list").about("List incoming and outgoing payments"))
 }
 
 fn payment_subcommand(cli: &CLI, matches: &ArgMatches) -> Result<(), Box<dyn std::error::Error>> {
@@ -203,7 +203,7 @@ static CONSOLE_LOGGER: ConsoleLogger = ConsoleLogger;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new("client")
-        .help("a CLI utility which communicates with a running Lightning Signer server via gRPC")
+        .about("a CLI utility which communicates with a running Lightning Signer server via gRPC")
         .arg(
             Arg::new("rpc")
                 .short('c')

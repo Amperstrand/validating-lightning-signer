@@ -24,8 +24,8 @@ pub fn init_secret_key(path: &str) -> Result<(), Box<dyn std::error::Error>> {
         info!("{} already exists", id_file.display());
         return Ok(());
     }
-    let priv_key = SecretKey::new(&mut rand::thread_rng());
-    fs::write(id_file, hex::encode(&priv_key[..]))?;
+    let priv_key = SecretKey::new(&mut rand::rng());
+    fs::write(id_file, hex::encode(priv_key.as_secret_bytes()))?;
     info!("Initialized secret key in {}", path);
     Ok(())
 }
@@ -33,13 +33,12 @@ pub fn init_secret_key(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 pub fn read_secret_key(path: &str) -> Result<SecretKey, Box<dyn std::error::Error>> {
     let file = state_file_path(path)?;
     let key_hex = fs::read_to_string(file).map_err(|_| "not initialized - use init command")?;
-    Ok(SecretKey::from_slice(&hex::decode(key_hex)?)?)
+    Ok(key_hex.parse()?)
 }
 
 pub fn read_public_key(path: &str) -> Result<secp256k1::PublicKey, Box<dyn std::error::Error>> {
     let secret_key = read_secret_key(path)?;
-    let secp = secp256k1::Secp256k1::new();
-    Ok(secp256k1::PublicKey::from_secret_key(&secp, &secret_key))
+    Ok(secp256k1::PublicKey::from_secret_key(&secret_key))
 }
 
 // Would prefer to use now_local but https://rustsec.org/advisories/RUSTSEC-2020-0071

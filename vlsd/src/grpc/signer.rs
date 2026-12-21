@@ -49,7 +49,6 @@ use vls_protocol_signer::vls_protocol::msgs;
 
 #[cfg(feature = "heapmon_requests")]
 use heapmon::{self, HeapMon, SummaryOrder};
-use lightning_storage_server::client::Auth;
 #[cfg(feature = "heapmon_requests")]
 use std::alloc::System;
 use std::env;
@@ -58,7 +57,7 @@ use tokio::sync::mpsc::Sender;
 use tonic::Streaming;
 use url::Url;
 use vls_frontend::external_persist::lss::Client as LssClient;
-use vls_frontend::external_persist::{self, ExternalPersist};
+use vls_frontend::external_persist::{self, Auth, ExternalPersist};
 use vls_persist::kvv::cloud::CloudKVVStore;
 use vls_protocol::msgs::{Message, SerBolt};
 use vls_util::persist::ExternalPersistWithHelper;

@@ -112,9 +112,9 @@ dependencies = [
 
 [[package]]
 name = "bitcoin-consensus-derive"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0468a0cbe4fb594b40940e107694c4edfc316a9d83bbeeff14ba1acbdfd291c2"
+checksum = "7d664058fbe866bd6e8e01a003eb8cdbce5f8c7bb0835621d7443b2b45a4031d"
 dependencies = [
  "proc-macro2",
  "quote",

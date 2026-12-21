@@ -17,7 +17,7 @@ libfuzzer-sys = "0.4"
 afl = "*"
 hex = "0.4"
 base64 = "0.21"
-env_logger = ">=0.9,<0.12"
+env_logger = ">=0.9, <0.12"
 log = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 vls-core = { path = "../vls-core", features = ["test_utils"] }
@@ -32,6 +32,24 @@ debug = 1
 [[bin]]
 name = "channel"
 path = "fuzz_targets/channel.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "channel_enforcing"
+path = "fuzz_targets/channel_enforcing.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "node_channel_enforcing"
+path = "fuzz_targets/node_channel_enforcing.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "node_payments_enforcing"
+path = "fuzz_targets/node_payments_enforcing.rs"
 test = false
 doc = false
 
@@ -54,5 +72,11 @@ path = "src/profile_channel.rs"
 [[bin]]
 name = "gen-splice-seeds"
 path = "src/bin/gen-splice-seeds.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "gen_corpus"
+path = "src/gen_corpus.rs"
 test = false
 doc = false

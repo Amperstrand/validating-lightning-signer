@@ -13,7 +13,7 @@ This file references and imports information from existing documentation. Always
 
 ### Architecture & Design
 - **[docs/overview/intro.md](./docs/overview/intro.md)** - Project overview, system architecture, validation flow
-- **[docs/policy-controls.md](./docs/policy-controls.md)** - Policy engine details and security rules
+- **[docs/security/policy-controls.md](./docs/security/policy-controls.md)** - Policy engine details and security rules
 - **[docs/security/](./docs/security/)** - Security model and threat mitigation
 
 ### Crate-Specific Documentation

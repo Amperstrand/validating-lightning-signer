@@ -1,4 +1,4 @@
-use super::{Error, ExternalPersist, Info};
+use super::{Auth, Error, ExternalPersist, Info};
 use async_trait::async_trait;
 use bitcoin::PublicKey;
 use lightning_signer::bitcoin;
@@ -11,6 +11,10 @@ use tokio::sync::Mutex;
 impl From<ClientError> for Error {
     fn from(e: ClientError) -> Self {
         match e {
+            ClientError::Random(e) => {
+                error!("LSS nonce generation error: {}", e);
+                Error::NotAvailable
+            }
             ClientError::Connect(e) => {
                 error!("LSS connect error: {}", e);
                 Error::NotAvailable
@@ -55,7 +59,7 @@ impl Client {
     /// In a production system, this should be verified and cached.
     pub async fn get_server_pubkey(uri: &str) -> Result<PublicKey, Error> {
         let pubkey = LssClient::get_info(uri).await?.0;
-        Ok(PublicKey::new(pubkey))
+        PublicKey::from_slice(&pubkey.serialize()).map_err(|_| Error::NotAvailable)
     }
 
     /// Create a new client.
@@ -65,14 +69,21 @@ impl Client {
     /// `auth` is the authentication token to use.  It includes the client public key.
     ///
     /// Note that the client public key is used to locate the client's data on the server.
-    pub async fn new(
-        uri: &str,
-        server_public_key: &PublicKey,
-        auth: LssAuth,
-    ) -> Result<Self, Error> {
+    pub async fn new(uri: &str, server_public_key: &PublicKey, auth: Auth) -> Result<Self, Error> {
         let (pubkey, _version) = LssClient::get_info(uri).await?;
 
-        assert_eq!(pubkey, server_public_key.inner, "server public key mismatch");
+        assert_eq!(
+            pubkey.serialize(),
+            server_public_key.inner.serialize(),
+            "server public key mismatch"
+        );
+        let auth = LssAuth {
+            client_id: lightning_storage_server::secp256k1::PublicKey::from_slice(
+                &auth.client_id.serialize(),
+            )
+            .expect("valid client public key"),
+            token: auth.token,
+        };
         let client = LssClient::new(uri, auth).await?;
         Ok(Self {
             client: Mutex::new(client),
@@ -105,8 +116,12 @@ impl ExternalPersist for Client {
 
     async fn info(&self) -> Result<Info, Error> {
         let (server_public_key, version) = LssClient::get_info(&self.uri).await?;
-        assert_eq!(self.server_public_key.inner, server_public_key, "server public key mismatch");
+        assert_eq!(
+            self.server_public_key.inner.serialize(),
+            server_public_key.serialize(),
+            "server public key mismatch"
+        );
 
-        Ok(Info { version, pubkey: server_public_key.clone() })
+        Ok(Info { version, pubkey: self.server_public_key.inner })
     }
 }

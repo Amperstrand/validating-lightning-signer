@@ -7,7 +7,6 @@ use core::time::Duration;
 use scopeguard::defer;
 
 use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
-use bitcoin::consensus::{Decodable, Encodable};
 use bitcoin::hashes::sha256::Hash as Sha256Hash;
 use bitcoin::hashes::sha256d::Hash as Sha256dHash;
 use bitcoin::hashes::{Hash, HashEngine};
@@ -390,11 +389,25 @@ impl NodeState {
         // the try_into must succeed, because we persisted hashes of the right length
         let invoices = invoices_v
             .into_iter()
-            .map(|(k, v)| (PaymentHash(k.try_into().expect("payment hash decode")), v.into()))
+            .map(|(k, v)| {
+                (
+                    PaymentHash(k.try_into().expect(
+                        "invoice keys should have been persisted from 32 byte PaymentHash",
+                    )),
+                    v.into(),
+                )
+            })
             .collect();
         let issued_invoices = issued_invoices_v
             .into_iter()
-            .map(|(k, v)| (PaymentHash(k.try_into().expect("payment hash decode")), v.into()))
+            .map(|(k, v)| {
+                (
+                    PaymentHash(k.try_into().expect(
+                        "issued_invoices keys should have been persisted from 32 byte PaymentHash",
+                    )),
+                    v.into(),
+                )
+            })
             .collect();
         let payments = preimages
             .into_iter()
@@ -542,10 +555,16 @@ impl NodeState {
                 outgoing_sat * 1000,
                 invoiced_amount,
             ) {
-                if payment.is_some() && invoiced_amount.is_none() {
-                    // TODO(331) workaround for an uninvoiced existing payment
-                    // is allowed to go out of balance because LDK does not
-                    // provide the preimage in time and removes the incoming HTLC first.
+                // TODO(331) workaround for an uninvoiced existing payment
+                // is allowed to go out of balance because LDK does not
+                // provide the preimage in time and removes the incoming HTLC first.
+                // That only ever shrinks the incoming side, so the total outgoing
+                // amount must not grow.  Any committed incoming HTLC creates the
+                // payment entry, so without this a node could reuse that payment hash
+                // to add unbounded outgoing HTLCs, on any channel (#589).
+                let allow_existing_unbalanced = invoiced_amount.is_none()
+                    && payment.is_some_and(|p| outgoing_sat <= p.incoming_outgoing().1);
+                if allow_existing_unbalanced {
                     #[cfg(not(feature = "log_pretty_print"))]
                     warn!(
                         "unbalanced routed payment on channel {} for hash {:?} \
@@ -603,7 +622,7 @@ impl NodeState {
             );
             self.excess_amount
                 .checked_add(balance_delta.1)
-                .expect("overflow")
+                .expect("NodeState.excess_amount + new claimable balance should fit in u64")
                 .checked_sub(balance_delta.0)
                 .ok_or_else(|| {
                     // policy-routing-deltas-only-htlc
@@ -675,12 +694,12 @@ impl NodeState {
             let excess_amount = self
                 .excess_amount
                 .checked_add(balance_delta.1)
-                .expect("overflow")
+                .expect("NodeState::validate_payments ensured that NodeState.excess_amount + new claimable balance should fit in u64")
                 .checked_sub(balance_delta.0)
-                .expect("validation didn't catch underflow");
+                .expect("NodeState::validate_payments ensured that NodeState.excess_amount + new claimable balance covers current claimable balance");
             for hash in fulfilled_issued_invoices.iter() {
                 debug!("mark issued invoice {} as fulfilled", hash.0.to_hex());
-                let payment = self.payments.get_mut(&*hash).expect("already checked");
+                let payment = self.payments.get_mut(&*hash).expect("apply_payments Preflight should have inserted every PaymentHash in fulfilled_issued_invoices in  NodeState.payments");
                 // Mark as fulfilled by setting a dummy preimage.
                 // This has the side-effect of the payment amount not being added
                 // to the excess_amount, because we set the preimage after the balance
@@ -699,7 +718,7 @@ impl NodeState {
             let hash = **hash_r;
             let incoming_sat = incoming_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
             let outgoing_sat = outgoing_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
-            let payment = self.payments.get_mut(&hash).expect("created above");
+            let payment = self.payments.get_mut(&hash).expect("apply_payments preflight should have inserted every PaymentHash from incoming_payment_summary/outgoing_payment_summary in NodeState.payments");
 
             let (incoming_cltv, outgoing_cltv) = if let Some(info) = commit_info {
                 // For counterparty commitment: offered=incoming (counterparty offers to us),
@@ -734,20 +753,15 @@ impl NodeState {
 
     /// Fulfills an HTLC.
     /// Performs bookkeeping on any invoice or routed payment with this payment hash.
+    /// Fails if `excess_amount` can't cover a routed payment's outgoing amount.
     pub fn htlc_fulfilled(
         &mut self,
         channel_id: &ChannelId,
         preimage: PaymentPreimage,
         validator: Arc<dyn Validator>,
-    ) -> bool {
+    ) -> Result<bool, ValidationError> {
         let payment_hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
         let mut fulfilled = false;
-        if let Some(issued) = self.issued_invoices.get_mut(&payment_hash) {
-            if !issued.is_fulfilled {
-                issued.is_fulfilled = true;
-                fulfilled = true;
-            }
-        }
         if let Some(payment) = self.payments.get_mut(&payment_hash) {
             // Getting an HTLC preimage moves HTLC values to the virtual balance of the recipient
             // on both input and output.
@@ -791,18 +805,80 @@ impl NodeState {
                         outgoing
                     );
                     if validator.enforce_balance() {
-                        self.excess_amount =
-                            self.excess_amount.checked_add(incoming).expect("overflow");
-                        // TODO(519) convert to checked error
-                        self.excess_amount =
-                            self.excess_amount.checked_sub(outgoing).expect("underflow");
+                        self.excess_amount = self
+                            .excess_amount
+                            .checked_add(incoming)
+                            .expect("NodeState.excess_amount + RoutedPayment incoming total should fit in u64")
+                            .checked_sub(outgoing)
+                            .ok_or_else(|| {
+                                policy_error(
+                                    "policy-routing-balanced",
+                                    format!(
+                                        "shortfall {} + {} - {}",
+                                        self.excess_amount, incoming, outgoing
+                                    ),
+                                )
+                            })?;
                     }
                 }
                 payment.preimage = Some(preimage);
                 fulfilled = true;
             }
         }
-        fulfilled
+        // Only after the shortfall check, so a failure leaves the invoice unfulfilled
+        if let Some(issued) = self.issued_invoices.get_mut(&payment_hash) {
+            if !issued.is_fulfilled {
+                issued.is_fulfilled = true;
+                fulfilled = true;
+            }
+        }
+        Ok(fulfilled)
+    }
+
+    /// Fulfills HTLCs for a batch of preimages, see [NodeState::htlc_fulfilled].
+    /// If any preimage fails, the whole batch is rolled back.
+    pub fn htlcs_fulfilled(
+        &mut self,
+        channel_id: &ChannelId,
+        preimages: Vec<PaymentPreimage>,
+        validator: Arc<dyn Validator>,
+    ) -> Result<bool, ValidationError> {
+        // htlc_fulfilled only changes these fields, so saving them is enough to roll back
+        let saved_excess_amount = self.excess_amount;
+        let saved: Vec<_> = preimages
+            .iter()
+            .map(|preimage| {
+                let hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
+                let issued = self.issued_invoices.get(&hash).map(|i| i.is_fulfilled);
+                let payment = self.payments.get(&hash).map(|p| p.preimage);
+                (hash, issued, payment)
+            })
+            .collect();
+        let mut fulfilled = false;
+        for preimage in preimages.into_iter() {
+            match self.htlc_fulfilled(channel_id, preimage, Arc::clone(&validator)) {
+                Ok(f) => fulfilled = f || fulfilled,
+                Err(e) => {
+                    for (hash, issued, payment) in saved.into_iter() {
+                        if let Some(is_fulfilled) = issued {
+                            self.issued_invoices
+                                .get_mut(&hash)
+                                .expect("htlc_fulfilled does not remove issued invoices")
+                                .is_fulfilled = is_fulfilled;
+                        }
+                        if let Some(preimage) = payment {
+                            self.payments
+                                .get_mut(&hash)
+                                .expect("htlc_fulfilled does not remove payments")
+                                .preimage = preimage;
+                        }
+                    }
+                    self.excess_amount = saved_excess_amount;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(fulfilled)
     }
 
     fn prune_time(pstate: &PaymentState) -> Duration {
@@ -1336,7 +1412,7 @@ impl Node {
         let (mut tracker, listener_entries) = services
             .persister
             .get_tracker(node_id.clone(), services.validator_factory.clone())
-            .expect("tracker not found for node");
+            .expect("Persist::new_tracker/update_tracker should have stored a ChainTracker retrievable by Persist::get_tracker for every NodeId returned by Persist::get_nodes");
         tracker.trusted_oracle_pubkeys = services.trusted_oracle_pubkeys.clone();
 
         tracker.set_allow_deep_reorgs(node_config.allow_deep_reorgs);
@@ -1349,8 +1425,9 @@ impl Node {
 
         let mut listeners = OrderedMap::from_iter(listener_entries.into_iter().map(|e| (e.0, e.1)));
 
-        for (channel_id0, channel_entry) in
-            persister.get_node_channels(&node_id).expect("channels not found for node")
+        for (channel_id0, channel_entry) in persister
+            .get_node_channels(&node_id)
+            .expect("Persist::new_channel/update_channel should have stored ChannelEntry values retrievable by Persist::get_node_channels")
         {
             let mut channels = node.channels.lock().unwrap();
             let channel_id = channel_entry.id;
@@ -1813,7 +1890,7 @@ impl Node {
             .new_channel(&self.get_id(), &stub)
             // Persist.new_channel should only fail if the channel was previously persisted.
             // So if it did fail, we have an internal error.
-            .expect("channel was in storage but not in memory");
+            .expect("Node restoration should have loaded every persisted ChannelId into Node.channels before Persist::new_channel was called");
         Ok((channel_id.clone(), Some(ChannelSlot::Stub(stub))))
     }
 
@@ -1830,21 +1907,23 @@ impl Node {
         services: NodeServices,
     ) -> Result<Arc<Node>, Status> {
         let network = Network::from_str(node_entry.network.as_str())
-            .expect("bad node network in persistence");
+            .expect("NodeEntry.network should have been persisted from a valid Network");
         let allow_deep_reorgs = if network == Network::Testnet { true } else { false };
         let key_derivation_style = KeyDerivationStyle::try_from(node_entry.key_derivation_style)
-            .expect("bad key derivation in peristence");
+            .expect(
+            "NodeEntry.key_derivation_style should have been persisted from valid KeyDerivationStyle",
+        );
         let config =
             NodeConfig { network, key_derivation_style, use_checkpoints: true, allow_deep_reorgs };
 
         let persister = services.persister.clone();
         let allowlist: Vec<Allowable> = persister
             .get_node_allowlist(node_id)
-            .expect("missing node allowlist in persistence")
+            .expect("Persist::update_node_allowlist should have stored an allowlist retrievable by Persist::get_node_allowlist for every NodeId returned by Persist::get_nodes")
             .iter()
             .map(|e| Allowable::from_str(e, network))
             .collect::<Result<_, _>>()
-            .expect("persisted allowable could not be parsed");
+            .expect("Node::update_allowlist should have persisted each Allowable for NodeEntry.network");
 
         let mut state = node_entry.state;
 
@@ -1927,11 +2006,11 @@ impl Node {
         let persister = services.persister.clone();
         let mut seeds = OrderedSet::from_iter(seed_persister.list().into_iter());
         for (node_id, node_entry) in
-            persister.get_nodes().expect("could not get nodes from persistence")
+            persister.get_nodes().expect("Persist::new_node should have stored NodeEntry and NodeState values retrievable by Persist::get_nodes")
         {
-            let seed = seed_persister
-                .get(&node_id.serialize().to_hex())
-                .expect(format!("no seed for node {:?}", node_id).as_str());
+            let seed = seed_persister.get(&node_id.serialize().to_hex()).expect(
+                format!("SeedPersist::put should have stored a seed retrievable by SeedPersist::get for NodeId {:?} returned by Persist::get_node", node_id).as_str(),
+            );
             let node = Node::restore_node(&node_id, node_entry, &seed, services.clone())?;
             nodes.insert(node_id, node);
             seeds.remove(&node_id.serialize().to_hex());
@@ -2932,8 +3011,26 @@ impl Node {
         Ok(())
     }
 
-    /// Replace the node's allowlist with the provided allowlist.
+    /// Replace the node's allowlist with the provided allowlist, and persist it.
+    ///
+    /// For an in-memory-only replacement, see
+    /// [`Node::unsafe_nonpersisting_replace_allowlist`].
     pub fn set_allowlist(&self, list: &[String]) -> Result<(), Status> {
+        let state = self.replace_allowlist(list)?;
+        self.update_allowlist(&state)?;
+        Ok(())
+    }
+
+    /// Replace the node's allowlist in memory only, leaving the persisted allowlist as it was.
+    ///
+    /// The change is lost on restart, and the in-memory and persisted allowlists differ until
+    /// then.  Meant for one-off runs, such as recovery, that must not change stored signer state.
+    pub fn unsafe_nonpersisting_replace_allowlist(&self, list: &[String]) -> Result<(), Status> {
+        drop(self.replace_allowlist(list)?);
+        Ok(())
+    }
+
+    fn replace_allowlist(&self, list: &[String]) -> Result<MutexGuard<'_, NodeState>, Status> {
         let mut state = self.get_state();
         state.allowlist.clear();
         for a in list.iter() {
@@ -2941,8 +3038,7 @@ impl Node {
                 .map_err(|e| invalid_argument(format!("could not parse {}", e)))?;
             state.allowlist.insert(allowable);
         }
-        self.update_allowlist(&state)?;
-        Ok(())
+        Ok(state)
     }
 
     fn update_allowlist(&self, state: &MutexGuard<NodeState>) -> Result<(), Status> {
@@ -2983,16 +3079,13 @@ impl Node {
         channel_id: &ChannelId,
         preimages: Vec<PaymentPreimage>,
         validator: Arc<dyn Validator>,
-    ) {
+    ) -> Result<(), ValidationError> {
         let mut state = self.get_state();
-        let mut fulfilled = false;
-        for preimage in preimages.into_iter() {
-            fulfilled =
-                state.htlc_fulfilled(channel_id, preimage, Arc::clone(&validator)) || fulfilled;
-        }
+        let fulfilled = state.htlcs_fulfilled(channel_id, preimages, validator)?;
         if fulfilled {
             trace_node_state!(state);
         }
+        Ok(())
     }
 
     /// Add an invoice.
@@ -3043,7 +3136,7 @@ impl Node {
         }
         state.invoices.insert(hash, payment_state);
         state.payments.entry(hash).or_insert_with(RoutedPayment::new);
-        self.persister.update_node(&self.get_id(), &*state).expect("node persistence failure");
+        self.persister.update_node(&self.get_id(), &*state).expect("NodeState with PaymentState for PaymentType::Invoice should have been persisted before Node::add_invoice returned");
 
         Ok(true)
     }
@@ -3100,7 +3193,7 @@ impl Node {
         }
         state.invoices.insert(payment_hash, payment_state);
         state.payments.entry(payment_hash).or_insert_with(RoutedPayment::new);
-        self.persister.update_node(&self.get_id(), &*state).expect("node persistence failure");
+        self.persister.update_node(&self.get_id(), &*state).expect("NodeState with PaymentState for PaymentType::Keysend should have been persisted before Node::add_keysend returned");
 
         Ok(true)
     }
@@ -3568,6 +3661,131 @@ mod tests {
         assert!(channels.get(&channel_id).is_none());
     }
 
+    // #598 setup: node enforces balance
+    fn revoke_test_nodes() -> (Arc<Node>, Arc<Node>) {
+        let node = init_node(TEST_NODE_CONFIG, TEST_SEED[0]);
+        let node1 = init_node(TEST_NODE_CONFIG, TEST_SEED[1]);
+        let mut policy = make_default_simple_policy(Network::Testnet);
+        policy.enforce_balance = true;
+        node.set_validator_factory(Arc::new(SimpleValidatorFactory::new_with_policy(policy)));
+        (node, node1)
+    }
+
+    // node pays a 20_000 sat invoice from node1
+    fn add_revoke_test_invoice(node: &Node, node1: &Node, x: u8) -> (PaymentPreimage, PaymentHash) {
+        let preimage = PaymentPreimage([x; 32]);
+        let hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let raw = build_test_invoice_with_time_and_amount("invoice", &hash, now, 20_000_000);
+        node.add_invoice(sign_invoice(node1, raw)).unwrap();
+        (preimage, hash)
+    }
+
+    fn revoke_test_channels(node: &Arc<Node>, node1: &Arc<Node>) -> (Channel, Channel) {
+        let (id, _) = node.new_channel_with_random_id(node).unwrap();
+        let (id1, _) = node1.new_channel_with_random_id(node1).unwrap();
+        let points = node.get_channel(&id).unwrap().lock().unwrap().get_channel_basepoints();
+        let points1 = node1.get_channel(&id1).unwrap().lock().unwrap().get_channel_basepoints();
+        let path = DerivationPath::master();
+        let setup = make_test_channel_setup_with_points(true, points1);
+        let mut chan = node.setup_channel(id, None, setup, &path).unwrap();
+        let setup1 = make_test_channel_setup_with_points(false, points);
+        let mut chan1 = node1.setup_channel(id1, None, setup1, &path).unwrap();
+        next_state(&mut chan, &mut chan1, 0, 2_999_000, 0, vec![], vec![]);
+        (chan, chan1)
+    }
+
+    // Validate holder commitment 1 with an offered HTLC that is not yet in
+    // the counterparty commitment.
+    fn validate_with_offered_htlc(chan: &mut Channel, chan1: &mut Channel, hash: PaymentHash) {
+        let offered = vec![make_htlc(hash, 20_000, 1000)];
+        let point = chan.get_per_commitment_point(1).unwrap();
+        let (sig, htlc_sigs) = chan1
+            .sign_counterparty_commitment_tx_phase2(
+                chan1.setup.funding_outpoint,
+                &point,
+                1,
+                0,
+                0,
+                2_979_000,
+                offered.clone(),
+                vec![],
+            )
+            .unwrap();
+        chan.validate_holder_commitment_tx_phase2(
+            chan.setup.funding_outpoint,
+            1,
+            0,
+            2_979_000,
+            0,
+            offered,
+            vec![],
+            &sig,
+            &htlc_sigs,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn revoke_holder_after_preimage_test() {
+        let (node, node1) = revoke_test_nodes();
+        let (preimage, hash) = add_revoke_test_invoice(&node, &node1, 7);
+        let (mut chan, mut chan1) = revoke_test_channels(&node, &node1);
+        validate_with_offered_htlc(&mut chan, &mut chan1, hash);
+        chan.htlcs_fulfilled(vec![preimage]).unwrap();
+
+        let res = chan.revoke_previous_holder_commitment(1);
+        assert_eq!(res.unwrap_err().message(), "policy failure: shortfall 0 + 2980000 - 3000000");
+        assert!(chan.enforcement_state.next_holder_commit_info.is_some());
+        assert_eq!(chan.enforcement_state.next_holder_commit_num, 1);
+    }
+
+    #[test]
+    fn revoke_holder_same_invoice_two_channels_test() {
+        let (node, node1) = revoke_test_nodes();
+        let (_, hash) = add_revoke_test_invoice(&node, &node1, 7);
+        let (mut chan_a, mut chan_a1) = revoke_test_channels(&node, &node1);
+        let (mut chan_b, mut chan_b1) = revoke_test_channels(&node, &node1);
+        validate_with_offered_htlc(&mut chan_a, &mut chan_a1, hash);
+        validate_with_offered_htlc(&mut chan_b, &mut chan_b1, hash);
+
+        assert!(chan_a.revoke_previous_holder_commitment(1).is_ok());
+        let err = chan_b.revoke_previous_holder_commitment(1).unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(
+            err.message(),
+            format!(
+                "policy failure: validate_payments: unbalanced payments on channel {}: [\"{}\"]",
+                chan_b.id0,
+                hash.0.to_hex()
+            )
+        );
+        assert!(chan_b.enforcement_state.next_holder_commit_info.is_some());
+        assert_eq!(node.get_state().payments[&hash].incoming_outgoing(), (0, 20_000));
+    }
+
+    #[test]
+    fn revoke_holder_shared_excess_two_channels_test() {
+        let (node, node1) = revoke_test_nodes();
+        let (preimage_a, hash_a) = add_revoke_test_invoice(&node, &node1, 7);
+        let (preimage_b, hash_b) = add_revoke_test_invoice(&node, &node1, 8);
+        let (mut chan_a, mut chan_a1) = revoke_test_channels(&node, &node1);
+        let (mut chan_b, mut chan_b1) = revoke_test_channels(&node, &node1);
+        // With the preimages known, each payment lowers our balance by 20_000,
+        // which only one of them can take from the excess.
+        node.get_state().excess_amount = 20_000;
+        chan_a.htlcs_fulfilled(vec![preimage_a, preimage_b]).unwrap();
+        validate_with_offered_htlc(&mut chan_a, &mut chan_a1, hash_a);
+        validate_with_offered_htlc(&mut chan_b, &mut chan_b1, hash_b);
+
+        assert!(chan_a.revoke_previous_holder_commitment(1).is_ok());
+        let err = chan_b.revoke_previous_holder_commitment(1).unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(err.message(), "policy failure: shortfall 0 + 2980000 - 3000000");
+        assert!(chan_b.enforcement_state.next_holder_commit_info.is_some());
+        assert_eq!(node.get_state().excess_amount, 0);
+    }
+
     #[test]
     fn commitment_point_provider_test() {
         let node = init_node(TEST_NODE_CONFIG, TEST_SEED[0]);
@@ -3635,6 +3853,100 @@ mod tests {
             Node::payment_state_from_keysend(payee_node_id, hash, 1234, node.clock.now()).unwrap();
         assert!(node.has_payment(&hash, &invoice_hash).unwrap());
         assert!(!node.has_payment(&PaymentHash([5; 32]), &invoice_hash).unwrap());
+    }
+
+    #[test]
+    fn uninvoiced_routed_payment_balance_test() {
+        let (node, channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let channel_id2 = ChannelId::new(&hex_decode(TEST_CHANNEL_ID[1]).unwrap());
+        let policy = make_default_simple_policy(Network::Testnet);
+        let validator = SimpleValidatorFactory::new_with_policy(policy).make_validator(
+            Network::Testnet,
+            node.get_id(),
+            None,
+        );
+        let hash = PaymentHash([1; 32]);
+        let amount = |a| -> Map<PaymentHash, u64> { vec![(hash, a)].into_iter().collect() };
+        let mut state = node.get_state();
+        let mut update = |channel_id: &ChannelId, incoming, outgoing| {
+            state.validate_and_apply_payments(
+                channel_id,
+                &amount(incoming),
+                &amount(outgoing),
+                &Default::default(),
+                validator.clone(),
+            )
+        };
+
+        assert_validation_ok!(update(&channel_id, 100, 0));
+        assert_validation_ok!(update(&channel_id2, 0, 90));
+
+        // an existing payment must not let outgoing grow past incoming
+        let result = update(&channel_id2, 0, 101);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+
+        // TODO(331) LDK can remove the incoming HTLC before it provides the preimage
+        assert_validation_ok!(update(&channel_id, 0, 0));
+        assert_validation_ok!(update(&channel_id2, 0, 90));
+
+        // but nothing can be added while unbalanced
+        let result = update(&channel_id2, 0, 91);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+
+        // shrinking outgoing while unbalanced is accepted
+        assert_validation_ok!(update(&channel_id2, 0, 40));
+
+        // and it can't grow back afterwards
+        let result = update(&channel_id2, 0, 90);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+    }
+
+    #[test]
+    fn uninvoiced_routed_payment_other_channel_test() {
+        let (node, _channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let channel_in = ChannelId::new(&[1; 32]);
+        let channel_out1 = ChannelId::new(&[2; 32]);
+        let channel_out2 = ChannelId::new(&[3; 32]);
+        let policy = make_default_simple_policy(Network::Testnet);
+        let validator = SimpleValidatorFactory::new_with_policy(policy).make_validator(
+            Network::Testnet,
+            node.get_id(),
+            None,
+        );
+        let hash = PaymentHash([1; 32]);
+        let amount = |a| -> Map<PaymentHash, u64> { vec![(hash, a)].into_iter().collect() };
+        let mut state = node.get_state();
+        let mut update = |channel_id: &ChannelId, incoming, outgoing| {
+            state.validate_and_apply_payments(
+                channel_id,
+                &amount(incoming),
+                &amount(outgoing),
+                &Default::default(),
+                validator.clone(),
+            )
+        };
+
+        assert_validation_ok!(update(&channel_in, 100, 0));
+        assert_validation_ok!(update(&channel_out1, 0, 90));
+
+        // a second outgoing channel can't push the total past the incoming amount
+        let result = update(&channel_out2, 0, 11);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+        assert_validation_ok!(update(&channel_out2, 0, 10));
+
+        // the incoming HTLC goes away first (TODO(331)), leaving the payment unbalanced
+        assert_validation_ok!(update(&channel_in, 0, 0));
+        assert_validation_ok!(update(&channel_out1, 0, 90));
+        assert_validation_ok!(update(&channel_out2, 0, 10));
+
+        // a different channel can't add outgoing to the unbalanced payment either
+        let channel_out3 = ChannelId::new(&[4; 32]);
+        let result = update(&channel_out3, 0, 1);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
+        let result = update(&channel_out2, 0, 11);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
     }
 
     #[test]
@@ -3710,7 +4022,7 @@ mod tests {
 
         assert_eq!(state.summary(), ("NodeState::summary 022d: 1 invoices, 0 issued_invoices, 1 payments, excess_amount 0, dbid_high_water_mark 0".to_string(), false));
 
-        // hash1 has no invoice, fails with strict validator, but only initially
+        // hash1 has no invoice, fails with strict validator
         let result = state.validate_and_apply_payments(
             &channel_id,
             &Map::new(),
@@ -3734,7 +4046,7 @@ mod tests {
 
         assert_eq!(state.summary(), ("NodeState::summary 022d: 1 invoices, 0 issued_invoices, 2 payments, excess_amount 0, dbid_high_water_mark 0".to_string(), false));
 
-        // TODO(331) hash1 has no invoice, passes with strict validator once the payment exists
+        // hash1 has no invoice, outgoing can't grow even though the payment exists
         let result = state.validate_and_apply_payments(
             &channel_id,
             &Map::new(),
@@ -3742,7 +4054,7 @@ mod tests {
             &Default::default(),
             strict_validator.clone(),
         );
-        assert_validation_ok!(result);
+        assert_eq!(result.unwrap_err().tag, "policy-commitment-htlc-routing-balance");
 
         assert_eq!(state.summary(), ("NodeState::summary 022d: 1 invoices, 0 issued_invoices, 2 payments, excess_amount 0, dbid_high_water_mark 0".to_string(), false));
 
@@ -4161,7 +4473,7 @@ mod tests {
             ));
         }
         node.with_channel(&channel_id, |chan| {
-            chan.htlcs_fulfilled(vec![preimage]);
+            chan.htlcs_fulfilled(vec![preimage])?;
             Ok(())
         })
         .unwrap();
@@ -4198,7 +4510,7 @@ mod tests {
             ));
         }
         node.with_channel(&channel_id, |chan| {
-            chan.htlcs_fulfilled(vec![preimage]);
+            chan.htlcs_fulfilled(vec![preimage])?;
             Ok(())
         })
         .unwrap();
@@ -4425,9 +4737,99 @@ mod tests {
         {
             let mut state = node.get_state();
             assert!(!state.issued_invoices.get(&hash).unwrap().is_fulfilled);
-            state.htlc_fulfilled(&channel_id, preimage, invoice_validator.clone());
+            state.htlc_fulfilled(&channel_id, preimage, invoice_validator.clone()).unwrap();
             assert!(state.issued_invoices.get(&hash).unwrap().is_fulfilled);
         }
+    }
+
+    #[test]
+    fn routed_preimage_shortfall_test() {
+        let (node, channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let preimage = PaymentPreimage([2; 32]);
+        let hash = PaymentHash(Sha256Hash::hash(&preimage.0).to_byte_array());
+
+        // also an issued invoice, which must stay unfulfilled when the check fails
+        node.sign_bolt11_invoice(build_test_invoice("invoice", &hash)).unwrap();
+
+        // demoting the tag to a warning must not skip the check
+        let mut policy = make_default_simple_policy(Network::Testnet);
+        policy.enforce_balance = true;
+        policy.filter =
+            PolicyFilter { rules: vec![FilterRule::new_warn("policy-routing-balanced")] };
+        let factory = SimpleValidatorFactory::new_with_policy(policy);
+        let validator = factory.make_validator(Network::Testnet, node.get_id(), None);
+
+        let mut state = node.get_state();
+        let mut payment = RoutedPayment::new();
+        payment.apply(&channel_id, 0, 100, None, None);
+        state.payments.insert(hash, payment);
+
+        // excess_amount can't cover the outgoing amount
+        state.excess_amount = 99;
+        assert_eq!(
+            state.htlc_fulfilled(&channel_id, preimage, validator.clone()),
+            Err(policy_error("policy-routing-balanced", "shortfall 99 + 0 - 100"))
+        );
+        assert_eq!(state.excess_amount, 99);
+        assert!(!state.payments.get(&hash).unwrap().is_fulfilled());
+        assert!(!state.issued_invoices.get(&hash).unwrap().is_fulfilled);
+
+        // excess_amount covers the outgoing amount
+        state.excess_amount = 150;
+        assert_eq!(state.htlc_fulfilled(&channel_id, preimage, validator.clone()), Ok(true));
+        assert_eq!(state.excess_amount, 50);
+        assert!(state.payments.get(&hash).unwrap().is_fulfilled());
+        assert!(state.issued_invoices.get(&hash).unwrap().is_fulfilled);
+    }
+
+    #[test]
+    fn routed_preimage_batch_rollback_test() {
+        let (node, channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let preimage1 = PaymentPreimage([3; 32]);
+        let hash1 = PaymentHash(Sha256Hash::hash(&preimage1.0).to_byte_array());
+        let preimage2 = PaymentPreimage([4; 32]);
+        let hash2 = PaymentHash(Sha256Hash::hash(&preimage2.0).to_byte_array());
+
+        node.sign_bolt11_invoice(build_test_invoice("invoice", &hash1)).unwrap();
+
+        let mut policy = make_default_simple_policy(Network::Testnet);
+        policy.enforce_balance = true;
+        let factory = SimpleValidatorFactory::new_with_policy(policy);
+        let validator = factory.make_validator(Network::Testnet, node.get_id(), None);
+
+        let mut state = node.get_state();
+        let mut payment1 = RoutedPayment::new();
+        payment1.apply(&channel_id, 0, 100, None, None);
+        state.payments.insert(hash1, payment1);
+        let mut payment2 = RoutedPayment::new();
+        payment2.apply(&channel_id, 0, 100, None, None);
+        state.payments.insert(hash2, payment2);
+
+        // the first preimage is covered, the second is not
+        state.excess_amount = 150;
+        assert_eq!(
+            state.htlcs_fulfilled(&channel_id, vec![preimage1, preimage2], validator.clone()),
+            Err(policy_error("policy-routing-balanced", "shortfall 50 + 0 - 100"))
+        );
+
+        // the first preimage was rolled back too
+        assert_eq!(state.excess_amount, 150);
+        assert!(!state.payments.get(&hash1).unwrap().is_fulfilled());
+        assert!(!state.issued_invoices.get(&hash1).unwrap().is_fulfilled);
+        assert!(!state.payments.get(&hash2).unwrap().is_fulfilled());
+
+        // a retry with enough excess applies the whole batch
+        state.excess_amount = 200;
+        assert_eq!(
+            state.htlcs_fulfilled(&channel_id, vec![preimage1, preimage2], validator.clone()),
+            Ok(true)
+        );
+        assert_eq!(state.excess_amount, 0);
+        assert!(state.payments.get(&hash1).unwrap().is_fulfilled());
+        assert!(state.issued_invoices.get(&hash1).unwrap().is_fulfilled);
+        assert!(state.payments.get(&hash2).unwrap().is_fulfilled());
     }
 
     #[test]
@@ -5380,7 +5782,7 @@ mod tests {
         let result = state.validate_payments(
             &channel_id,
             &vec![(terminal_hash1, 225)].into_iter().collect(),
-            &vec![(orig_hash1, 150)].into_iter().collect(),
+            &vec![(orig_hash1, 50)].into_iter().collect(),
             &Default::default(),
             validator.clone(),
         );
@@ -5601,6 +6003,25 @@ mod tests {
         assert!(update_channel > 0, "maybe_sync_persister did not write the ready channel");
         assert!(update_tracker > 0, "maybe_sync_persister did not write the tracker");
         assert!(allowlist > 0, "maybe_sync_persister did not write the allowlist");
+    }
+
+    #[test]
+    fn test_nonpersisting_replace_allowlist_does_not_persist() {
+        let persister = Arc::new(RecordingPersister::new(false));
+        let node = make_node_with_persister(persister.clone());
+        let stored = "tb1qhetd7l0rv6kca6wvmt25ax5ej05eaat9q29z7z".to_string();
+        let replacement = "mv4rnyY3Su5gjcDNzbMLKBQkBicCtHUtFB".to_string();
+        assert_status_ok!(node.set_allowlist(&[stored.clone()]));
+
+        persister.reset();
+        assert_status_ok!(node.unsafe_nonpersisting_replace_allowlist(&[replacement.clone()]));
+
+        assert_eq!(node.allowlist().expect("allowlist"), vec![format!("address:{}", replacement)]);
+        assert_eq!(persister.counts(), (0, 0, 0, 0));
+
+        // set_allowlist still persists
+        assert_status_ok!(node.set_allowlist(&[replacement.clone()]));
+        assert_eq!(persister.counts(), (0, 0, 0, 1));
     }
 
     #[test]
