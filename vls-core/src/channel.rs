@@ -1689,21 +1689,30 @@ impl Channel {
             refusals.push(format!("slot commitment {} recomposes to {}", n, recomposed_txid));
         }
 
-        {
-            let validator = self.validator();
-            policy_err!(
-                validator,
-                "policy-commitment-close-tx-mismatch",
-                "none of the closable holder commitments ({:?}) recompose to the host's transaction {}; candidates: {}",
-                candidates,
-                expected_txid,
-                refusals.join(", ")
-            )
-        }
+        // No validated commitment recomposes to the host's transaction.
+        // We NEVER sign a transaction we cannot reproduce from our own
+        // validated state — so the reply is the signer's recomposition of
+        // the claimed number's closable commitment (the pre-F-5 behavior),
+        // with a loud warning naming the divergence. A hard refusal is
+        // deliberately NOT returned: CLN's hsmd contract has no error
+        // path for sign_commitment_tx (lightningd fatal()s on a
+        // non-signature reply, killing the node before its own fallback
+        // — e.g. test_splice_candidate_spent_before_lock asks for the
+        // new-era tx first, then closes on the old funding). The
+        // signature is over our own commitment shape; if it is not the
+        // host's tx the host's broadcast simply fails (no funds at
+        // risk), and the warning is the diagnostic.
+        warn!(
+            "policy-commitment-close-tx-mismatch: none of the closable holder \
+             commitments ({:?}) recompose to the host's transaction {}; \
+             signing the claimed commitment {} instead (host's broadcast \
+             will fail if this is not its tx); candidates: {}",
+            candidates,
+            expected_txid,
+            claimed_commitment_number,
+            refusals.join(", ")
+        );
 
-        // Permissive continuation: the pre-F-5 behavior — sign the
-        // claimed number's commitment (this mode's contract is warn,
-        // not enforce).
         let holder_commitment =
             self.get_holder_commitment_for_close(claimed_commitment_number)?;
         self.sign_closable_holder_commitment(holder_commitment)

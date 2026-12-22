@@ -26,6 +26,8 @@
 
 use crate::channel::{Channel, ChannelBase};
 use crate::node::SpendType;
+use lightning::ln::chan_utils::make_funding_redeemscript;
+use bitcoin::hashes::Hash;
 use crate::util::test_utils::*;
 
 /// Open a channel through the node-stored path and validate era-A's
@@ -210,7 +212,13 @@ fn rail_checked_close_signs_the_matching_commitment_under_a_stale_claim() {
 }
 
 #[test]
-fn rail_checked_close_refuses_a_tx_matching_no_closable_commitment() {
+fn rail_checked_close_mismatch_signs_the_claimed_commitment_with_a_warning() {
+    // A tx matching no closable commitment must NEVER be signed as the
+    // host's; the signer signs its own recomposition of the CLAIMED
+    // number's closable commitment (the pre-F-5 behavior) — never a
+    // hard refusal (CLN's hsmd contract fatal()s on a non-signature
+    // reply). Rail: the call succeeds and the signature is over the
+    // signer's current commitment, not the bogus host tx.
     let node_ctx = test_node_ctx(0);
     let node1 = init_node(TEST_NODE_CONFIG, TEST_SEED[1]);
     let node = &node_ctx.node;
@@ -225,14 +233,43 @@ fn rail_checked_close_refuses_a_tx_matching_no_closable_commitment() {
     let mut chan1 = node1.setup_channel(id1, None, setup1, &path).unwrap();
     next_state(&mut chan, &mut chan1, 0, 2_999_000, 0, vec![], vec![]);
 
+    let current_txid = chan
+        .get_current_holder_commitment_transaction()
+        .expect("current holder commitment transaction")
+        .trust()
+        .txid();
     let bogus_txid = bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::all_zeros());
-    let res = chan.sign_holder_commitment_tx_phase2_checked(0, &bogus_txid);
-    let err = res
-        .err()
-        .expect("a tx matching no closable commitment must be refused");
-    assert!(
-        err.message().contains("none of the closable holder commitments"),
-        "expected the typed mismatch refusal, got: {}",
-        err.message()
-    );
+    assert_ne!(current_txid, bogus_txid);
+
+    // ECDSA nonces are random, so compare the MESSAGE the signature
+    // commits to: it must verify against the sighash of the signer's own
+    // recomposed current commitment (never the host's bogus tx).
+    let checked_sig = chan
+        .sign_holder_commitment_tx_phase2_checked(0, &bogus_txid)
+        .expect("mismatch signs the claimed commitment (no refusal)");
+    let cp = chan.counterparty_pubkeys().funding_pubkey;
+    let holder_key = chan.keys.pubkeys(&node_ctx.secp_ctx).funding_pubkey;
+    let redeem = make_funding_redeemscript(&holder_key, &cp);
+    let value = chan.setup.channel_value_sat;
+    let tx = chan
+        .get_current_holder_commitment_transaction()
+        .expect("current holder commitment transaction")
+        .trust()
+        .built_transaction()
+        .transaction
+        .clone();
+    let digest = bitcoin::sighash::SighashCache::new(&tx)
+        .p2wsh_signature_hash(
+            0,
+            &redeem,
+            bitcoin::Amount::from_sat(value),
+            bitcoin::sighash::EcdsaSighashType::All,
+        )
+        .expect("sighash")
+        .to_raw_hash()
+        .to_byte_array();
+    let sighash = bitcoin::secp256k1::Message::from_digest(digest);
+    let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+    secp.verify_ecdsa(&sighash, &checked_sig, &holder_key)
+        .expect("the mismatch-path signature must verify against the signer's own commitment");
 }
