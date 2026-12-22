@@ -25,7 +25,7 @@ verified_cases = 12
 total_cases = 12
 modes = ["permissive", "strict"]
 last_delivered = 2026-08-30
-last_strict_verified = 2026-09-30
+last_strict_verified = 2026-12-22
 delivery_commit = "dc5b77e73e93896f5f9af371ef3304b27ca9ec5c"
 
 [cln]
@@ -48,7 +48,10 @@ strict_verified_revision = "988251455"
 suite_file = "tests/test_splicing.py"
 
 [vls]
-branch = "inr2-splice-dev"
+branch = "upstream-sync"
+# Canonical since 2026-12-22: inr2-splice-dev ∪ d1-integration ∪
+# upstream main 33dfdbbd (2026-12-21). See docs/upstream-sync.md for
+# the merge record and the remaining delta map.
 # The deterministic (no live nodes) splice suites CI must keep green:
 unit_suite = "cargo test -p vls-core --features test_utils splice"
 scenario_suite = "cargo test -p vls-core --features test_utils,splice_trace splice_scenario"
@@ -57,11 +60,11 @@ fuzz_suite = "cd fuzz && RUSTFLAGS=--cfg=fuzzing cargo test"
 
 [verification_log]
 # Newest last. Only full-ladder rows belong here.
-2026-08-30 = "delivery: 12 passed in 372.99s (2x consecutive)"
-2026-08-31 = "soak: 5/5 rc=0, arm-verified (claim upgraded 2x -> 7x)"
+2026-08-30 = "delivery: 12 passed in 372.99s (2x consecutive)"2026-08-31 = "soak: 5/5 rc=0, arm-verified (claim upgraded 2x -> 7x)"
 2026-09-02 = "permissive full matrix 59/0 incl. test_splicing 12/12"
 2026-09-03 = "strict 12 passed in 385.42s @ the 1800s bound"
 2026-09-30 = "strict 12/12 manifest green, 19P/0F before a 1800s reap in the non-manifest EC-7 late force-close remainder (abort_after_sigs_sent itself green post 63aa71b6) — CLN inr2-splice-harness-v26.06.8@5e799b8f2 (full 3-bug fundee fix: units + channel-role + prior-balance, = upstream PR 9591 splice-fundee-msat semantics), vlsd bins splice-initial-allowance-exact@4a82f3b8 (PR-A/B/C + 63aa71b6 EC-7 close fix + 7effd825 carried-term drop: allowance = reported push exactly), ARM cln:socket 54 starts; native arm rc=0; D1 FINAL same day (playground #268 owner decision, negative-guard-redesign pair: CLN negative-guard-redesign-v26@988251455 + twin -ff branch negative-guard-redesign@50b3b6bf8 — host total now includes pending-at-setup HTLCs attributable to the fundee — and vls negative-guard-redesign@fd710500 — WARN stray-host detectors + fundee-splice-out rail): manifest 12/12 strict in a COMPLETED 326.80s run, ARM cln:socket 50 starts, vls-core 687/0, unit rails 3x + RED/GREEN A/B; EC-7 family deselected there (pre-existing base stall, reproduced identically with D1-free control bins @5ff8c8d8), non-manifest rbf_htlc_sigs teardown gossip error; -ff lineage full file under D1 18/19 (sole failure = the pre-existing -ff gossip drift, present in the pre-D1 soak)"
+2026-12-22 = "upstream-sync campaign (playground #261 vls-upstream-sync): branch = inr2-splice-dev ∪ d1-integration ∪ upstream main 33dfdbbd (merge commits 733357a5 + d36d79b2, all deterministic suites green: vls-core 701/0/2i, scenario 11/0, restore 1/0, fuzz 73/0). UNMODIFIED upstream CLN compatibility (zero-patch injection via the stock --subdaemon option, pytest plugin, arm-verified every run): CLN v26.12.1 permissive 25/25 (first run 24/25 — the test_commit_crash_splice announce-race, an upstream CLN channeld interleaving bug, root-caused + minimal patch 0001 banked in playground splice-dev/upstream-cln/patches/); v26.12.1+patch strict (VLS_PERMISSIVE=0) 21 passed/4 skipped/0 failed in 321.92s, ARM cln:socket 51 starts (skips = strict-unpassable by design: dev_sign_last_tx real-sign latch + raw-sendpay EC-6, documented in strict_skiplist); CLN master c5502d48d+patch strict 22 passed/4 skipped/0 failed in 338.71s, ARM 53 starts; mixed interop (node-1 VLS, node-2 stock hsmd) test_splice green; fork inr2-splice-harness-v26.06.9@4b7cc466c strict 20 passed/4 skipped/0 failed in 502.98s, ARM 49 starts (valgrind run same verdict in 1804.86s + one uninit-read finding in the fork's own channeld instrumentation)."
 ```
 
 ## The 12-case ladder
