@@ -677,7 +677,16 @@ impl InitHandler {
                     })),
                 ))
             }
-            m => unimplemented!("init loop {}: unimplemented message {:?}", self.id, m),
+            // An unexpected message before the init negotiation completes
+            // is a protocol violation by the counterparty (a proxy that
+            // skipped the HsmdInit replay, or a hostile/misbehaving
+            // frontend) — refuse the message, never panic the signer:
+            // the process-wide death took healthy channels down with it
+            // (earned live: a proxy relaunch after a chain-follower
+            // startup panic delivered CheckPubKey into a fresh init
+            // loop, 2026-12-21 smoke run). The arriving message's name
+            // is already logged by log_request above.
+            m => Err(Error::Protocol(ProtocolError::UnexpectedType(0))),
         }
     }
 }

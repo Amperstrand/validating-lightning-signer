@@ -22,7 +22,7 @@ use lightning_signer::chain::tracker::Headers;
 use lightning_signer::txoo::proof::{ProofType, TxoProof};
 use lightning_signer::txoo::{decode_checkpoint, CHECKPOINTS_BITCOIN, CHECKPOINTS_TESTNET};
 #[allow(unused_imports)]
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
 
 use crate::frontend::SourceFactory;
 use crate::{ChainTrack, HeartbeatMonitor};
@@ -90,7 +90,40 @@ impl ChainFollower {
                 );
                 txoo_source_factory.get_source(ckp_height, ckp_hash, ckp_filter_header).await
             } else {
-                let genesis_hash = client.get_block_hash(0).await.unwrap().unwrap();
+                // regtest: no txoo checkpoints — query the genesis hash
+                // from bitcoind. bitcoind may not be reachable yet when
+                // the proxy starts (a startup race earned live on
+                // 2026-12-21: the ConnectionRefused unwrap killed the
+                // proxy and with it every channel's signer session).
+                // The follower cannot fail by signature, so retry:
+                // fast (250ms) for the first ~10s, then a slow 5s
+                // cadence — bitcoind arriving later (container
+                // ordering) is a legitimate startup shape, and the
+                // wait is loud, not silent.
+                let genesis_hash = 'found: {
+                    let mut attempt = 0u32;
+                    loop {
+                        match client.get_block_hash(0).await {
+                            Ok(Some(h)) => break 'found h,
+                            // Ok(None): bitcoind answered without a genesis hash — keep retrying.
+                            Ok(None) => {}
+                            Err(e) => {
+                                if attempt % 240 == 0 {
+                                    warn!(
+                                        "follower {} waiting for bitcoind RPC at {} (attempt {}): {}",
+                                        tracker.log_prefix(),
+                                        rpc_url,
+                                        attempt,
+                                        e
+                                    );
+                                }
+                                let delay = if attempt < 40 { 250 } else { 5000 };
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                                attempt += 1;
+                            }
+                        }
+                    }
+                };
                 let filter_header = FilterHeader::all_zeros();
 
                 txoo_source_factory.get_source(0, genesis_hash, filter_header).await
