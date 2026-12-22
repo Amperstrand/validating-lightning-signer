@@ -866,10 +866,20 @@ impl Handler for RootHandler {
                     self.node
                         .with_channel(&channel_id, |chan| chan.sign_mutual_close_tx(&tx, &opaths))?
                 } else {
-                    // We ignore everything in the message other than the commitment number,
-                    // since the signer already has this info.
+                    // The signer recomposes the commitment from its own
+                    // validated state — but the recomposition MUST match the
+                    // transaction the host asked us to sign (F-5: the
+                    // aggravated asymmetric-lock close carries a commitment
+                    // number from the host's divergent view; a silent
+                    // signature over a different tx is a fund-safety shape).
+                    // The checked path resolves the closable candidate that
+                    // matches the host's tx and refuses loudly otherwise.
+                    let expected_txid = tx.compute_txid();
                     self.node.with_channel(&channel_id, |chan| {
-                        chan.sign_holder_commitment_tx_phase2(m.commitment_number)
+                        chan.sign_holder_commitment_tx_phase2_checked(
+                            m.commitment_number,
+                            &expected_txid,
+                        )
                     })?
                 };
                 Ok(Box::new(msgs::SignCommitmentTxReply { signature: to_bitcoin_sig(sig) }))

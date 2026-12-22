@@ -545,37 +545,111 @@ fn scenario_pending_htlc_at_lock() {
     sc.expect("HTLC-bearing commitment on B validates", v.is_ok());
     v.expect("validate");
 
-    // Lock B with the HTLC still pending — the lock installs the
-    // no-HTLC baseline for the new funding.
+    // Lock B with the HTLC still pending. F-5 CORRECTION (2026-12-22):
+    // the lock KEEPS the validated new-era commitment (tagged with the
+    // current funding) — it is the host's actual last_tx; the old
+    // "install a no-HTLC baseline" clobber replaced it with a feerate-0
+    // fake whose recomposition is a different tx, so the unilateral
+    // close signed garbage (CLN test_splice_aggravated_close; stock hsmd
+    // never notices because it signs the host's tx statelessly).
     let _s3 = sc.step("funding_locked B with HTLC still pending");
     sc.cln_sends("lock_outpoint", Some(json!({"funding": "B", "htlcs_pending": 1})));
-    node_ctx.node.confirm_funding_lock(&channel_id, &new_outpoint).expect("lock");
-    let baseline = node_ctx
+    let pre_lock_txid = node_ctx
         .node
         .with_channel(&channel_id, |chan| {
+            let tx = chan.get_current_holder_commitment_transaction()?;
+            Ok(tx.trust().txid())
+        })
+        .ok();
+    node_ctx.node.confirm_funding_lock(&channel_id, &new_outpoint).expect("lock");
+    let kept = node_ctx
+        .node
+        .with_channel(&channel_id, |chan| {
+            let e = &chan.enforcement_state;
+            let tx = chan.get_current_holder_commitment_transaction()?;
             Ok((
-                chan.enforcement_state
-                    .current_holder_commit_info
-                    .as_ref()
-                    .map(|i| i.htlcs_is_empty()),
-                chan.enforcement_state
-                    .current_counterparty_commit_info
-                    .as_ref()
-                    .map(|i| i.htlcs_is_empty()),
+                e.current_holder_commit_info.as_ref().map(|i| i.htlcs_is_empty()),
+                e.current_counterparty_commit_info.as_ref().map(|i| i.htlcs_is_empty()),
+                e.holder_commitment_funding == Some(chan.setup.funding_outpoint),
+                tx.trust().txid(),
             ))
         })
         .unwrap();
-    sc.transition("AB_PENDING_HTLC", "B_LOCKED_BASELINE", "funding_locked B (baseline install)");
+    sc.transition("AB_PENDING_HTLC", "B_LOCKED_BASELINE", "funding_locked B (validated commitment kept)");
     sc.state(
         "B_LOCKED_BASELINE",
         json!({
             "eras_live": ["B"],
-            "baseline": "empty-HTLC infos installed at lock (num-0-equivalent)",
-            "htlc_risk": "pending HTLCs not carried into the baseline — visible in the trace diff",
+            "baseline": "the validated HTLC-bearing new-era commitment is KEPT (tag == current funding) — the host's last_tx",
+            "htlc_risk": "resolved: the unilateral close now recomposes the host's actual commitment",
         }),
     );
     sc.invariant(
-        "baseline infos are HTLC-free at lock",
+        "the validated new-era commitment survives the lock (F-5)",
+        kept.0 == Some(false)
+            && kept.2
+            && pre_lock_txid.map(|t| t == kept.3).unwrap_or(true),
+        Some(json!({"holder_htlc_free": kept.0, "cp_htlc_free": kept.1, "tagged_current": kept.2})),
+    );
+
+    sc.finish("passed");
+}
+
+/// Scenario 5b (F-5 companion): the lock WITHOUT a validated new-era
+/// commitment still installs the Fix #14 no-HTLC baseline — the
+/// fallback path the F-5 guard narrows to (an untagged / previous-era
+/// current info at lockin).
+#[test]
+fn scenario_lock_without_validated_new_era_installs_baseline() {
+    let mut sc = ScenarioRunner::with_states(
+        "lock_without_validated_new_era",
+        &["A_LOCKED", "AB_PENDING", "B_LOCKED_BASELINE"],
+    );
+
+    let node_ctx = test_node_ctx(1);
+    let mut chan_ctx = fund_test_channel(&node_ctx, 1_000_000);
+    let channel_id = chan_ctx.channel_id.clone();
+    let old_setup = chan_ctx.setup.clone();
+    sc.state("A_LOCKED", json!({"eras_live": ["A"]}));
+
+    let mut tx_ctx = TestFundingTxContext::new();
+    tx_ctx.inputs.push(TxIn {
+        previous_output: old_setup.funding_outpoint,
+        script_sig: bitcoin::ScriptBuf::new(),
+        sequence: bitcoin::Sequence::MAX,
+        witness: bitcoin::Witness::default(),
+    });
+    chan_ctx.setup.channel_value_sat += 100_000;
+    let vout = tx_ctx.add_channel_outpoint(&node_ctx, &chan_ctx, chan_ctx.setup.channel_value_sat);
+    let splice_tx = tx_ctx.to_tx();
+    let new_outpoint = OutPoint { txid: splice_tx.compute_txid(), vout };
+
+    let _s1 = sc.step("splice A -> B, NO new-era commitment exchanged");
+    assert!(funding_tx_setup_channel(&node_ctx, &mut chan_ctx, &splice_tx, vout).is_none());
+    sc.state("AB_PENDING", json!({"eras_live": ["A", "B"], "new_era_commitments": 0}));
+
+    let _s2 = sc.step("funding_locked B without a validated new-era commitment");
+    node_ctx.node.confirm_funding_lock(&channel_id, &new_outpoint).expect("lock");
+    let baseline = node_ctx
+        .node
+        .with_channel(&channel_id, |chan| {
+            let e = &chan.enforcement_state;
+            Ok((
+                e.current_holder_commit_info.as_ref().map(|i| i.htlcs_is_empty()),
+                e.current_counterparty_commit_info.as_ref().map(|i| i.htlcs_is_empty()),
+            ))
+        })
+        .unwrap();
+    sc.transition("AB_PENDING", "B_LOCKED_BASELINE", "funding_locked B (baseline install)");
+    sc.state(
+        "B_LOCKED_BASELINE",
+        json!({
+            "eras_live": ["B"],
+            "baseline": "empty-HTLC infos installed at lock (num-0-equivalent, the Fix #14 fallback)",
+        }),
+    );
+    sc.invariant(
+        "baseline infos are HTLC-free at lock (fallback path)",
         baseline.0 == Some(true) && baseline.1 == Some(true),
         Some(json!({"holder_empty": baseline.0, "cp_empty": baseline.1})),
     );

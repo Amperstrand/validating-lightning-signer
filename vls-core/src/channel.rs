@@ -1580,6 +1580,181 @@ impl Channel {
         Ok(sig)
     }
 
+    /// Sign a holder commitment when force-closing, VALIDATING the
+    /// host's transaction claim: the signer only ever signs a
+    /// recomposition of one of its own closable holder commitments, and
+    /// it must be the one matching the transaction the host asked us
+    /// to sign (F-5: the aggravated asymmetric-lock close arrives with
+    /// a commitment NUMBER from the host's divergent view while
+    /// carrying the latest payment commitment tx — accommodate the
+    /// label, never the transaction: a silent signature over a
+    /// different tx than the host's is a fund-safety shape).
+    pub fn sign_holder_commitment_tx_phase2_checked(
+        &mut self,
+        claimed_commitment_number: u64,
+        expected_txid: &bitcoin::Txid,
+    ) -> Result<Signature, Status> {
+        // Candidate closable commitments, in preference order: the
+        // host's claimed number, the latest (pending-next or current),
+        // and the era-initial shape (num = next-1 with an empty current
+        // slot). Each candidate still passes the closable selector
+        // (revocation and state enforcement happen there).
+        let latest = if self.enforcement_state.next_holder_commit_info.is_some() {
+            self.enforcement_state.next_holder_commit_num
+        } else {
+            self.enforcement_state
+                .next_holder_commit_num
+                .checked_sub(1)
+                .ok_or_else(|| internal_error("channel was not open: commit info missing"))?
+        };
+        let era_initial = self.enforcement_state.next_holder_commit_num.checked_sub(1);
+
+        let mut candidates: Vec<u64> = vec![claimed_commitment_number, latest];
+        if let Some(ei) = era_initial {
+            candidates.push(ei);
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut refusals: Vec<String> = Vec::new();
+        for &n in &candidates {
+            let holder_commitment = match self.get_holder_commitment_for_close(n) {
+                Ok(hc) => hc,
+                Err(_) => continue, // not closable at this number: not a candidate
+            };
+            let (recomposed_tx, _, _) = self.recompose_holder_commitment_tx(
+                holder_commitment.commitment_number,
+                &holder_commitment.info,
+            )?;
+            let recomposed_txid = recomposed_tx.trust().txid();
+            if &recomposed_txid == expected_txid {
+                info!(
+                    "closing with holder commitment {} (host claimed {}; txid match)",
+                    n, claimed_commitment_number
+                );
+                return self.sign_closable_holder_commitment(holder_commitment);
+            }
+            refusals.push(format!("commitment {} recomposes to {}", n, recomposed_txid));
+        }
+
+        // The state slots directly: a validated pending-next holder
+        // commitment funded on the CURRENT outpoint is closable even when
+        // the current slot still holds a previous-era commitment (the
+        // aggravated post-lock shape: the splice commitment is pending-
+        // next, never revoked because no further exchange happened, and
+        // the selector's era-initial branch requires an empty current
+        // slot — F-5).
+        let estate = &self.enforcement_state;
+        let slot_candidates: Vec<(u64, ClosableHolderCommitment)> = {
+            let mut v = Vec::new();
+            if let Some((info, sigs)) = &estate.next_holder_commit_info {
+                if estate.holder_commitment_funding == Some(self.setup.funding_outpoint) {
+                    v.push((
+                        estate.next_holder_commit_num,
+                        ClosableHolderCommitment {
+                            commitment_number: estate.next_holder_commit_num,
+                            info: info.clone(),
+                            counterparty_signatures: sigs.clone(),
+                        },
+                    ));
+                }
+            }
+            if let Some(info) = &estate.current_holder_commit_info {
+                if let Some(n) = estate.next_holder_commit_num.checked_sub(1) {
+                    if let Some(sigs) = &estate.current_counterparty_signatures {
+                        v.push((
+                            n,
+                            ClosableHolderCommitment {
+                                commitment_number: n,
+                                info: info.clone(),
+                                counterparty_signatures: sigs.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            v
+        };
+        for (n, hc) in slot_candidates {
+            let (recomposed_tx, _, _) =
+                self.recompose_holder_commitment_tx(n, &hc.info)?;
+            let recomposed_txid = recomposed_tx.trust().txid();
+            if &recomposed_txid == expected_txid {
+                info!(
+                    "closing with holder commitment {} from the state slot (host claimed {}; txid match)",
+                    n, claimed_commitment_number
+                );
+                return self.sign_closable_holder_commitment(hc);
+            }
+            refusals.push(format!("slot commitment {} recomposes to {}", n, recomposed_txid));
+        }
+
+        {
+            let validator = self.validator();
+            policy_err!(
+                validator,
+                "policy-commitment-close-tx-mismatch",
+                "none of the closable holder commitments ({:?}) recompose to the host's transaction {}; candidates: {}",
+                candidates,
+                expected_txid,
+                refusals.join(", ")
+            )
+        }
+
+        // Permissive continuation: the pre-F-5 behavior — sign the
+        // claimed number's commitment (this mode's contract is warn,
+        // not enforce).
+        let holder_commitment =
+            self.get_holder_commitment_for_close(claimed_commitment_number)?;
+        self.sign_closable_holder_commitment(holder_commitment)
+    }
+
+    /// The signing body shared by the close paths: recompose, sign, and
+    /// latch the channel closed.
+    fn sign_closable_holder_commitment(
+        &mut self,
+        holder_commitment: ClosableHolderCommitment,
+    ) -> Result<Signature, Status> {
+        let (recomposed_tx, _per_commitment_point, _txkeys) = self.recompose_holder_commitment_tx(
+            holder_commitment.commitment_number,
+            &holder_commitment.info,
+        )?;
+
+        // We provide a dummy signature for the remote, since we don't require that sig
+        // to be passed in to this call.  It would have been better if HolderCommitmentTransaction
+        // didn't require the remote sig.
+        // TODO(516) remove dummy sigs here and in phase 2 protocol
+        let htlcs_len = recomposed_tx.nondust_htlcs().len();
+        let mut htlc_dummy_sigs = Vec::with_capacity(htlcs_len);
+        htlc_dummy_sigs.resize(htlcs_len, Self::dummy_sig());
+
+        // Holder commitments need an extra wrapper for the LDK signature routine.
+        let recomposed_holder_tx = HolderCommitmentTransaction::new(
+            recomposed_tx,
+            Self::dummy_sig(),
+            htlc_dummy_sigs,
+            &self.keys.pubkeys(&self.secp_ctx).funding_pubkey,
+            &self.counterparty_pubkeys().funding_pubkey,
+        );
+
+        // Sign the recomposed commitment.
+        let node = self.get_node();
+        let sig = self
+            .keys
+            .sign_holder_commitment(
+                &self.make_channel_parameters(),
+                &recomposed_holder_tx,
+                node.get_entropy_source(),
+                &self.secp_ctx,
+            )
+            .map_err(|_| internal_error("failed to sign"))?;
+
+        self.enforcement_state.channel_closed = true;
+        trace_enforcement_state!(self);
+        self.persist()?;
+        Ok(sig)
+    }
+
     /// Reconstruct the current holder commitment transaction without signing it.
     pub fn get_current_holder_commitment_transaction(
         &self,
@@ -1595,6 +1770,22 @@ impl Channel {
             self.recompose_holder_commitment_tx(commitment_number, info2)?;
 
         Ok(recomposed_tx)
+    }
+
+    /// Test-only: the recomposed transaction of the pending-next holder
+    /// commitment (the F-5 rail needs its txid as the honest host's claim).
+    #[cfg(test)]
+    pub(crate) fn get_pending_next_holder_commitment_txid_for_testing(
+        &self,
+    ) -> Result<bitcoin::Txid, Status> {
+        let (info2, _) = self
+            .enforcement_state
+            .next_holder_commit_info
+            .as_ref()
+            .ok_or_else(|| internal_error("no pending-next holder commitment"))?;
+        let n = self.enforcement_state.next_holder_commit_num;
+        let (recomposed_tx, _, _) = self.recompose_holder_commitment_tx(n, info2)?;
+        Ok(recomposed_tx.trust().txid())
     }
 
     /// Sign a holder commitment and HTLCs when recovering from node failure.
@@ -2391,7 +2582,24 @@ impl Channel {
         self.prev_setup = None;
         self.prev_prev_setup = None;
         self.enforcement_state.retire_prev_funding();
-        if was_splice {
+        // F-5: the new era's VALIDATED holder commitment is tagged with the
+        // current funding (validate → holder_commitment_funding, carried
+        // through activation). When the lockin finds that tag, the current
+        // slot holds the real commitment the host will close with — keep
+        // it. The synthetic baseline below is only for the old-funding-scale
+        // residue Fix #14 targeted (an untagged or previous-era current
+        // info). Clobbering the validated commitment replaced it with a
+        // feerate-0 baseline whose recomposition is a DIFFERENT transaction
+        // than the host's: the unilateral close then signed garbage
+        // (bitcoind: mandatory-script-verify-flag-failed; stock hsmd signs
+        // the host's tx statelessly and never notices). Live shape: CLN's
+        // aggravated asymmetric-lock close (test_splice_aggravated_close).
+        let current_is_validated_new_era = self
+            .enforcement_state
+            .holder_commitment_funding
+            .is_some_and(|f| f == self.setup.funding_outpoint)
+            && self.enforcement_state.current_holder_commit_info.is_some();
+        if was_splice && !current_is_validated_new_era {
             // Fix #14 (the crash27 xpay decode), revised (p8 session):
             // the surviving channel-scoped infos at the lockin are
             // old-funding-scale (the multi-view exchange's last write)
