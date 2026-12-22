@@ -23,4 +23,4 @@ rusty-tags.emacs
 # python bytecode (trace tooling runs in-tree)
 __pycache__/
 *.pyc
-target/
+target
