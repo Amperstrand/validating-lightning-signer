@@ -65,7 +65,10 @@ mod tests {
             chan.enforcement_state.set_next_counterparty_revoke_num_for_testing(commit_num - 1);
 
             if phase2 {
+                // fork-local: the phase 2 entry points are era-aware and take
+                // the funding outpoint the commitment spends
                 chan.sign_counterparty_commitment_tx_phase2(
+                    chan.setup.funding_outpoint,
                     &remote_per_commitment_point,
                     commit_num,
                     feerate_per_kw,
@@ -151,6 +154,7 @@ mod tests {
         if phase2 {
             node_ctx.node.with_channel(&chan_ctx.channel_id, |chan| {
                 chan.validate_holder_commitment_tx_phase2(
+                    chan.setup.funding_outpoint,
                     commit_num,
                     feerate_per_kw,
                     to_broadcaster,

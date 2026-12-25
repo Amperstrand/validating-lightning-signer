@@ -1415,12 +1415,18 @@ impl Channel {
         // again before changing any state or releasing the revocation secret.
         // (Upstream 66d5c56f; kept with the era-aware claimable valuation
         // that the splice window requires.)
+        //
+        // `commit_info` is the commitment being activated (upstream !948 for
+        // #590: the commitment that introduces a bad CLTV delta is the one
+        // rejected). !948 predates 66d5c56f, so this call site is a fork
+        // adaptation of it - the same one the MR needs when it is rebased.
         state.validate_payments(
             &self.id0,
             &incoming_payment_summary,
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(info2),
         )?;
 
         // checked above
