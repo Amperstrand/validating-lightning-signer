@@ -867,13 +867,16 @@ impl Handler for RootHandler {
                         .with_channel(&channel_id, |chan| chan.sign_mutual_close_tx(&tx, &opaths))?
                 } else {
                     // The signer recomposes the commitment from its own
-                    // validated state — but the recomposition MUST match the
-                    // transaction the host asked us to sign (F-5: the
-                    // aggravated asymmetric-lock close carries a commitment
-                    // number from the host's divergent view; a silent
-                    // signature over a different tx is a fund-safety shape).
-                    // The checked path resolves the closable candidate that
-                    // matches the host's tx and refuses loudly otherwise.
+                    // validated state — and prefers the closable commitment
+                    // whose recomposition MATCHES the transaction the host
+                    // asked us to sign (F-5: the aggravated asymmetric-lock
+                    // close carries a commitment number from the host's
+                    // divergent view; a silent signature over a different tx
+                    // is a fund-safety shape). If none matches, the checked
+                    // path signs the signer's own recomposition of the
+                    // claimed commitment with a loud warning — never the
+                    // host's transaction, and never a refusal (a
+                    // non-signature reply is fatal to lightningd here).
                     let expected_txid = tx.compute_txid();
                     self.node.with_channel(&channel_id, |chan| {
                         chan.sign_holder_commitment_tx_phase2_checked(

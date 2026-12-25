@@ -13,8 +13,17 @@
 //!    the current funding (the validated new-era commitment) instead of
 //!    clobbering it with the baseline;
 //! 2. the checked close (`sign_holder_commitment_tx_phase2_checked`)
-//!    signs only the closable commitment whose recomposition MATCHES
-//!    the host's transaction, and refuses loudly otherwise.
+//!    signs only a recomposition of its own closable holder commitments,
+//!    preferring the one whose recomposition MATCHES the host's transaction.
+//!    When none matches it still never signs the host's transaction: it
+//!    signs its own recomposition of the CLAIMED number's closable
+//!    commitment and logs a loud typed warning
+//!    (`policy-commitment-close-tx-mismatch`) naming the divergence.
+//!    It does not refuse: CLN's hsmd client has no error path for
+//!    `sign_commitment_tx` — a non-signature reply is `fatal()`
+//!    (`lightningd/peer_control.c`, `sign_last_tx`), which would kill the
+//!    node at the moment it is closing. The host's broadcast of a
+//!    transaction that is not ours simply fails; no funds are at risk.
 //!
 //! Rails (campaign doctrine — both rails):
 //! - must-accept (the aggravated shape, RED before fix 1): after the
@@ -22,7 +31,9 @@
 //!   signs.
 //! - must-accept: a stale/garbage claimed number with the CURRENT
 //!   commitment's txid signs the matching commitment.
-//! - must-refuse: a bogus txid refuses with the typed mismatch error.
+//! - must-not-sign-the-host's-tx: a bogus txid yields a signature over the
+//!   signer's OWN commitment (verified against its sighash) plus the
+//!   warning — never a signature over the bogus transaction.
 
 use crate::channel::{Channel, ChannelBase};
 use crate::node::SpendType;
