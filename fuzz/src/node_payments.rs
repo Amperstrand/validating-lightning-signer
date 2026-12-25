@@ -688,17 +688,35 @@ impl NodePaymentsFuzz {
             );
             let existing = self.model.payments[p].as_ref();
             let (mut incoming, mut outgoing) = flows[p];
+            // The implementation validates the CLTV delta against the candidate
+            // commitment's own HTLCs for this payment, merged with the extrema
+            // recorded on the payment (#590, upstream !948): the commitment that
+            // introduces a bad delta is the one that is rejected. Both views are
+            // from our perspective: `offered` is our outgoing, `received` our
+            // incoming (as in apply_model_commit).
+            let cand_incoming =
+                candidate.received.iter().filter(|h| h.payment == p).map(|h| h.cltv).min();
+            let cand_outgoing =
+                candidate.offered.iter().filter(|h| h.payment == p).map(|h| h.cltv).max();
+            let (recorded_incoming, recorded_outgoing) = existing
+                .map_or((None, None), |payment| (payment.incoming_min, payment.outgoing_max));
+            let incoming_min = match (recorded_incoming, cand_incoming) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let outgoing_max = match (recorded_outgoing, cand_outgoing) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let (Some(inc), Some(out)) = (incoming_min, outgoing_max) {
+                reject |= inc <= out || inc - out < CLTV_DELTA;
+            }
             if let Some(payment) = existing {
                 for other in 0..CHANNELS {
                     if c != other {
                         incoming += payment.incoming[other];
                         outgoing += payment.outgoing[other];
                     }
-                }
-                // The implementation checks accumulated CLTV bounds during the following
-                // validation. They are historical extrema, not recomputed live bounds.
-                if let (Some(inc), Some(out)) = (payment.incoming_min, payment.outgoing_max) {
-                    reject |= inc <= out || inc - out < CLTV_DELTA;
                 }
             }
             let incoming_msat = incoming * 1000;
@@ -1315,6 +1333,13 @@ pub fn enforcing_node_payment_seeds() -> Vec<(&'static str, Vec<PaymentAction>)>
         actions.push(Heartbeat);
         seeds.push((name, actions));
     }
+    // The order of the upstream reproducer for #590: the counterparty commitment
+    // is the first one to carry the bad outgoing HTLC. It must be the one rejected.
+    let mut cp_first = vec![add(0, 0, false, 4, 1)];
+    cp_first.extend(both(0));
+    cp_first.push(add(1, 0, true, 3, 0));
+    cp_first.push(Commit { channel: 1, holder: false });
+    seeds.push(("cltv_insufficient_counterparty_first", cp_first));
     let mut pending = vec![auth(0, 0, 3), add(0, 0, true, 3, 0)];
     pending.extend(both(0));
     pending.extend([
@@ -1404,6 +1429,7 @@ mod tests {
                 | "bolt12_amountless_offer_overpay"
                 | "multipart_overpay"
                 | "cltv_insufficient"
+                | "cltv_insufficient_counterparty_first"
                 | "cltv_inverted"
                 | "revoke_without_validate"
         )
