@@ -693,7 +693,14 @@ impl State {
             );
         }
 
-        for change in decode_state.changes.drain(..) {
+        // Undo the changes in reverse order: the block applied them in
+        // transaction order, and a later change depends on the state its
+        // predecessors built (a close, then the sweep of an output of that
+        // close; an HTLC spend, then the second-level spend). Reverting a
+        // parent first left the child's backward change with nothing to
+        // undo - an unwrapped None, i.e. a signer crash on reorg
+        // (upstream #600).
+        for change in decode_state.changes.drain(..).rev() {
             self.apply_backward_change(&mut adds, &mut removes, change);
         }
 
@@ -858,13 +865,18 @@ impl State {
                 outpoints.set_htlc_output_spent(vout, false);
                 let outpoint = OutPoint { txid: outpoints.txid, vout };
                 outpoints.remove_second_level_htlc_output(&second_level_htlc_outpoint);
-                adds.push(outpoint);
-                removes.push(second_level_htlc_outpoint);
+                // The caller inverts these, so they must be populated exactly
+                // as in apply_forward_change (see the note above): re-add the
+                // first-level outpoint to the watches, drop the second-level
+                // one. They were swapped, which left the tracker not watching
+                // a live HTLC outpoint after a reorg (upstream #600).
+                removes.push(outpoint);
+                adds.push(second_level_htlc_outpoint);
             }
             StateChange::SecondLevelHTLCOutputSpent(outpoint) => {
                 let closing_outpoints = self.closing_outpoints.as_mut().unwrap();
                 closing_outpoints.set_second_level_htlc_spent(outpoint, false);
-                adds.push(outpoint);
+                removes.push(outpoint);
             }
             StateChange::MutualCloseConfirmed(_txid, funding_outpoint) => {
                 self.mutual_closing_height = None;
@@ -2548,6 +2560,186 @@ mod tests {
                 format!("{} at {} until {}", expected_prefix, height, height + depth_limit);
             assert_eq!(diagnostic, expected);
         }
+    }
+
+    // ---- reorg rails for upstream #600 (ChainMonitor reorg bugs) -------------
+    //
+    // A reorged block must leave the monitor exactly where it was, with exactly
+    // the watch set it had: the signer must neither crash on the reorg nor stop
+    // watching a live outpoint afterwards. Both defects were in reorg handling.
+
+    fn sorted(mut v: Vec<OutPoint>) -> Vec<OutPoint> {
+        v.sort_by_key(|o| (o.txid.to_byte_array(), o.vout));
+        v
+    }
+
+    fn no_htlc_counterparty_commitment(
+        node: &Arc<Node>,
+        channel_id: &ChannelId,
+    ) -> (Transaction, u32) {
+        let commit_num = 23;
+        let feerate_per_kw = 1000;
+        let (to_holder, to_cp) = (100_000, 200_000);
+        let tx = node
+            .with_channel(channel_id, |chan| {
+                let per_commitment_point = make_test_pubkey(12);
+                let info2 = chan.build_counterparty_commitment_info(
+                    to_holder,
+                    to_cp,
+                    vec![],
+                    vec![],
+                    feerate_per_kw,
+                )?;
+                chan.set_next_counterparty_commit_num_for_testing(
+                    commit_num + 1,
+                    per_commitment_point.clone(),
+                );
+                chan.enforcement_state.current_counterparty_commit_info = Some(info2);
+                Ok(chan.make_counterparty_commitment_tx(
+                    &per_commitment_point,
+                    commit_num,
+                    feerate_per_kw,
+                    to_holder,
+                    to_cp,
+                    vec![],
+                ))
+            })
+            .expect("make_counterparty_commitment_tx");
+        let closing_tx = tx.trust().built_transaction().transaction.clone();
+        let (closing_txid, holder_output_index, _cp_output_index, htlc_output_indices) =
+            extract_tx_info(&closing_tx, to_holder, to_cp, &vec![]);
+        assert_eq!(closing_tx.compute_txid(), closing_txid);
+        assert!(htlc_output_indices.is_empty());
+        (closing_tx, holder_output_index)
+    }
+
+    #[test]
+    fn rail_reorg_of_intra_block_close_and_sweep_does_not_panic() {
+        // one block carries the counterparty's commitment AND the sweep of our
+        // output in it; the reorg replays the block's changes backwards, and a
+        // forward-order replay undid the close before the sweep it depends on
+        let block_hash = BlockHash::all_zeros();
+        let (node, channel_id, monitor, _funding_txid) = setup_funded_channel();
+        let (closing_tx, holder_output_index) = no_htlc_counterparty_commitment(&node, &channel_id);
+        let sweep_tx = make_tx(vec![make_txin2(closing_tx.compute_txid(), holder_output_index)]);
+        let before = monitor.get_state().clone();
+
+        monitor.on_add_block(&[closing_tx.clone(), sweep_tx.clone()], &block_hash);
+        assert_eq!(monitor.closing_depth(), 1);
+        {
+            let state = monitor.get_state();
+            assert!(state.closing_outpoints.as_ref().expect("closing").is_all_spent());
+        }
+
+        monitor.on_remove_block(&[closing_tx, sweep_tx], &block_hash);
+
+        // the state guard is a non-reentrant lock: scope it before any other call
+        {
+            let after = monitor.get_state();
+            assert!(after.closing_outpoints.is_none(), "the close is undone");
+            assert_eq!(after.unilateral_closing_height, None);
+            assert_eq!(after.height, before.height);
+        }
+        assert_eq!(monitor.closing_depth(), 0);
+    }
+
+    #[test]
+    fn rail_reorg_watch_set_is_what_the_forward_pass_handed_the_tracker() {
+        // apply_backward_change documents that it populates (adds, removes)
+        // exactly like apply_forward_change, because the tracker inverts them
+        // on removal. The HTLC arms were inverted: after a reorg the tracker
+        // stopped watching the live first-level HTLC outpoint and started
+        // watching a second-level outpoint that no longer exists.
+        let block_hash = BlockHash::all_zeros();
+        let (_, _, monitor, funding_txid) = setup_funded_channel();
+        let funding_outpoint = OutPoint::new(funding_txid, 0);
+        let closing_txid = Txid::from_byte_array([9u8; 32]);
+        let second_level = OutPoint::new(Txid::from_byte_array([7u8; 32]), 0);
+
+        let mut state = monitor.get_state().clone();
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = vec![StateChange::UnilateralCloseConfirmed(
+            closing_txid,
+            funding_outpoint,
+            Some(0),
+            vec![1, 2],
+        )];
+        state.on_add_block_end(&block_hash, &mut ds);
+
+        let closed = state.clone();
+
+        // the next block spends HTLC output 1; it is then reorged out
+        let changes = vec![StateChange::HTLCOutputSpent(1, second_level)];
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = changes.clone();
+        let (adds_f, removes_f) = state.on_add_block_end(&block_hash, &mut ds);
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = changes;
+        let (adds_b, removes_b) = state.on_remove_block_end(&block_hash, &mut ds);
+
+        assert_eq!(sorted(adds_b), sorted(adds_f), "backward adds must match forward adds");
+        assert_eq!(
+            sorted(removes_b),
+            sorted(removes_f),
+            "backward removes must match forward removes"
+        );
+        assert_eq!(format!("{:?}", state), format!("{:?}", closed), "state restored");
+
+        // the HTLC spend again, this time kept ...
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = vec![StateChange::HTLCOutputSpent(1, second_level)];
+        state.on_add_block_end(&block_hash, &mut ds);
+        let spent = state.clone();
+
+        // ... and then, in the block after, the second-level output it created
+        let changes = vec![StateChange::SecondLevelHTLCOutputSpent(second_level)];
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = changes.clone();
+        let (adds_f, removes_f) = state.on_add_block_end(&block_hash, &mut ds);
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = changes;
+        let (adds_b, removes_b) = state.on_remove_block_end(&block_hash, &mut ds);
+
+        assert_eq!(sorted(adds_b), sorted(adds_f));
+        assert_eq!(sorted(removes_b), sorted(removes_f));
+        assert_eq!(format!("{:?}", state), format!("{:?}", spent), "state restored");
+    }
+
+    #[test]
+    fn rail_reorg_of_intra_block_htlc_and_second_level_spend_does_not_panic() {
+        // an HTLC output and the second-level output it creates, spent in one
+        // block: the backward pass must undo the child before the parent
+        let block_hash = BlockHash::all_zeros();
+        let (_, _, monitor, funding_txid) = setup_funded_channel();
+        let funding_outpoint = OutPoint::new(funding_txid, 0);
+        let closing_txid = Txid::from_byte_array([9u8; 32]);
+        let second_level = OutPoint::new(Txid::from_byte_array([7u8; 32]), 0);
+
+        let mut state = monitor.get_state().clone();
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = vec![StateChange::UnilateralCloseConfirmed(
+            closing_txid,
+            funding_outpoint,
+            Some(0),
+            vec![1, 2],
+        )];
+        state.on_add_block_end(&block_hash, &mut ds);
+        let closed = state.clone();
+
+        let changes = vec![
+            StateChange::HTLCOutputSpent(1, second_level),
+            StateChange::SecondLevelHTLCOutputSpent(second_level),
+        ];
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = changes.clone();
+        let (adds_f, removes_f) = state.on_add_block_end(&block_hash, &mut ds);
+        let mut ds = BlockDecodeState::new_with_block_hash(&state, &block_hash);
+        ds.changes = changes;
+        let (adds_b, removes_b) = state.on_remove_block_end(&block_hash, &mut ds);
+
+        assert_eq!(sorted(adds_b), sorted(adds_f));
+        assert_eq!(sorted(removes_b), sorted(removes_f));
+        assert_eq!(format!("{:?}", state), format!("{:?}", closed), "state restored");
     }
 
     fn setup_funded_channel() -> (Arc<Node>, ChannelId, ChainMonitor, Txid) {
