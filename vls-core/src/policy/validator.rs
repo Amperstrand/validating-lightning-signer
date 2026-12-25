@@ -28,6 +28,7 @@ use txoo::proof::{TxoProof, VerifyError};
 
 use crate::channel::{ChannelBalance, ChannelId, ChannelSetup, ChannelSlot};
 use crate::invoice::{Invoice, InvoiceAttributes};
+use crate::policy::error::policy_error;
 use crate::policy::{Policy, MAX_CLOCK_SKEW, MIN_INVOICE_EXPIRY};
 #[cfg(feature = "timeless_workaround")]
 use crate::policy::{INVOICE_AHEAD_TOLERANCE, INVOICE_BEHIND_TOLERANCE};
@@ -311,6 +312,14 @@ pub trait Validator {
                 "no validated holder commitment for close number {} (splice era without a validated holder commitment?)",
                 commitment_number
             );
+            // `policy_err!` does not return when a filter demotes this policy to a
+            // warning, but there is still no validated commitment to return.
+            // Refuse with an error that no filter can demote, instead of
+            // unwrapping None (which killed the signer process).
+            return Err(policy_error(
+                "policy-holder-commitment-missing",
+                format!("no validated holder commitment for close number {}", commitment_number),
+            ));
         }
         let commitment_info = estate.current_holder_commit_info.as_ref().unwrap().clone();
         Ok(commitment_info)

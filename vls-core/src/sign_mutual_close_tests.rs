@@ -1428,4 +1428,55 @@ mod tests {
             }
         ));
     }
+
+    // A closing transaction with no outputs is a host protocol error, not a
+    // policy: it used to reach the output-pairing logic in
+    // decode_and_validate_mutual_close_tx, which indexes tx.output[0] and
+    // tx.output[1] — index out of bounds, the signer process died (any mode,
+    // no filter needed). Refused now; the channel is untouched.
+    #[test]
+    fn sign_mutual_close_tx_with_no_outputs_is_refused_not_a_panic() {
+        let rv = sign_mutual_close_tx_with_mutators_outbound!(
+            |_chan, _to_holder, _to_counterparty, _holder_script, _counter_script, _outpoint| {},
+            |tx, wallet_paths, _allowlist| {
+                tx.output.clear();
+                wallet_paths.clear();
+            },
+            |chan| {
+                // Channel should not be marked closed
+                assert_eq!(chan.enforcement_state.channel_closed, false);
+            }
+        );
+        let err = rv.expect_err("a closing tx with no outputs");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("invalid number of outputs: 0"),
+            "the host must see why: {}",
+            err.message()
+        );
+    }
+
+    // More than two outputs was already refused by the same format check; this
+    // pins that the refusal is a typed error on the channel path too.
+    #[test]
+    fn sign_mutual_close_tx_with_three_outputs_is_refused_not_a_panic() {
+        let rv = sign_mutual_close_tx_with_mutators_outbound!(
+            |_chan, _to_holder, _to_counterparty, _holder_script, _counter_script, _outpoint| {},
+            |tx, wallet_paths, _allowlist| {
+                let extra = tx.output[0].clone();
+                tx.output.push(extra);
+                wallet_paths.push(DerivationPath::master());
+            },
+            |chan| {
+                assert_eq!(chan.enforcement_state.channel_closed, false);
+            }
+        );
+        let err = rv.expect_err("a closing tx with three outputs");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(
+            err.message().contains("invalid number of outputs: 3"),
+            "the host must see why: {}",
+            err.message()
+        );
+    }
 }

@@ -1269,7 +1269,11 @@ impl Validator for SimpleValidator {
             }
         });
 
-        if tx.output.len() > 2 {
+        // A closing transaction has one or two outputs. Zero is a format
+        // violation from the host, not only a policy: the output-pairing
+        // logic below indexes tx.output[0] and tx.output[1] and panicked
+        // on an empty transaction. Refuse, never crash the signer.
+        if tx.output.is_empty() || tx.output.len() > 2 {
             transaction_format_err!(
                 self,
                 "policy-mutual-other",
@@ -1278,8 +1282,17 @@ impl Validator for SimpleValidator {
             );
         }
 
-        // The caller checked, this shouldn't happen
-        assert_eq!(wallet_paths.len(), tx.output.len());
+        // The callers check this; a mismatch is still a host protocol error and
+        // is refused. It was an assert_eq!, i.e. a host-triggerable panic.
+        if wallet_paths.len() != tx.output.len() {
+            transaction_format_err!(
+                self,
+                "policy-mutual-other",
+                "wallet path count {} does not match tx output count {}",
+                wallet_paths.len(),
+                tx.output.len(),
+            );
+        }
 
         if estate.current_holder_commit_info.is_none() {
             policy_err!(self, "policy-mutual-other", "current_holder_commit_info missing");
@@ -1864,6 +1877,14 @@ impl Validator for SimpleValidator {
                 incoming_cltv,
                 outgoing_cltv
             );
+            // `policy_err!` does not return when a filter demotes this policy to a
+            // warning (VLS_PERMISSIVE, or a filter rule for the tag). Nothing is
+            // left to check, and the subtraction below needs
+            // incoming_cltv > outgoing_cltv: without this return it underflowed
+            // and panicked vlsd (overflow checks) or wrapped and passed the delta
+            // check (release) — found on the permissive arm of the CLN parity
+            // campaign, 2026-12-23.
+            return Ok(());
         }
 
         let delta = incoming_cltv - outgoing_cltv;
@@ -2164,6 +2185,9 @@ pub struct TestSimpleValidatorBuilder {
     max_htlc_value_sat: Option<u64>,
     use_chain_state: Option<bool>,
     network: Network,
+    /// When set, the validator demotes the matching policy tags to warnings
+    /// (what VLS_PERMISSIVE=1 and filter rules do in production).
+    filter: Option<PolicyFilter>,
 }
 
 #[cfg(test)]
@@ -2180,7 +2204,13 @@ impl TestSimpleValidatorBuilder {
             max_htlc_value_sat: None,
             use_chain_state: None,
             network: Network::Testnet,
+            filter: None,
         }
+    }
+
+    pub fn filter(mut self, filter: PolicyFilter) -> Self {
+        self.filter = Some(filter);
+        self
     }
 
     pub fn cltv_delta(mut self, cltv_delta: u32) -> Self {
@@ -2241,6 +2271,9 @@ impl TestSimpleValidatorBuilder {
         }
         if let Some(val) = self.use_chain_state {
             policy.use_chain_state = val;
+        }
+        if let Some(filter) = self.filter {
+            policy.filter = filter;
         }
 
         SimpleValidator {
