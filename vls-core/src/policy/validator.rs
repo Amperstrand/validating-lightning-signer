@@ -369,7 +369,26 @@ pub trait Validator {
             );
         }
 
-        estate.set_next_counterparty_commit_num(num, current_point, current_commitment_info);
+        estate.set_next_counterparty_commit_num(
+            num,
+            current_point,
+            current_commitment_info.clone(),
+        );
+        // The first commitment of a new funding re-uses the previous number
+        // (BOLTs #1160 splice semantics), so the setter above sees no
+        // progression and stores nothing - while the retiring funding's copy
+        // was already moved to the justice snapshot at the splice swap. A
+        // counterparty commitment we have just validated and signed is the
+        // counterparty's live state: record it as current. Without this the
+        // slot stayed empty until the counterparty advanced, and a mutual
+        // close in between was refused ("current_counterparty_commit_info
+        // missing" - CLN parked-then-splice-signed, 2026-12-23/25). An
+        // identical retry on the same funding (funding_changed false) keeps
+        // the upstream behaviour.
+        if funding_changed {
+            estate.current_counterparty_point = Some(current_point);
+            estate.current_counterparty_commit_info = Some(current_commitment_info);
+        }
         Ok(())
     }
 

@@ -2616,7 +2616,14 @@ impl Channel {
             .holder_commitment_funding
             .is_some_and(|f| f == self.setup.funding_outpoint)
             && self.enforcement_state.current_holder_commit_info.is_some();
-        if was_splice && !current_is_validated_new_era {
+        // The same question for the COUNTERPARTY slot: the new era's commitment
+        // we validated and signed (recorded at sign time, tagged with the
+        // current funding) is the real state. A baseline is only for a slot
+        // that is otherwise empty.
+        let cp_is_validated_new_era = self.enforcement_state.counterparty_commitment_funding
+            == Some(self.setup.funding_outpoint)
+            && self.enforcement_state.current_counterparty_commit_info.is_some();
+        if was_splice && !(current_is_validated_new_era && cp_is_validated_new_era) {
             // Fix #14 (the crash27 xpay decode), revised (p8 session):
             // the surviving channel-scoped infos at the lockin are
             // old-funding-scale (the multi-view exchange's last write)
@@ -2649,10 +2656,17 @@ impl Channel {
                 let ih = self.enforcement_state.initial_holder_value;
                 (ih, self.setup.channel_value_sat.saturating_sub(ih))
             };
-            self.enforcement_state.current_holder_commit_info =
-                Some(CommitmentInfo2::new(false, to_cp, to_holder, vec![], vec![], 0));
-            self.enforcement_state.current_counterparty_commit_info =
-                Some(CommitmentInfo2::new(true, to_holder, to_cp, vec![], vec![], 0));
+            // Each slot keeps a real new-era commitment; only an untagged or
+            // previous-era one is replaced (F-5: clobbering a validated holder
+            // commitment made the unilateral close sign a different tx).
+            if !current_is_validated_new_era {
+                self.enforcement_state.current_holder_commit_info =
+                    Some(CommitmentInfo2::new(false, to_cp, to_holder, vec![], vec![], 0));
+            }
+            if !cp_is_validated_new_era {
+                self.enforcement_state.current_counterparty_commit_info =
+                    Some(CommitmentInfo2::new(true, to_holder, to_cp, vec![], vec![], 0));
+            }
         }
         self.persist()?;
         Ok(())

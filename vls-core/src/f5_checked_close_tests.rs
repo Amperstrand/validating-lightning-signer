@@ -39,6 +39,7 @@ use crate::channel::{Channel, ChannelBase};
 use crate::node::SpendType;
 use lightning::ln::chan_utils::make_funding_redeemscript;
 use bitcoin::hashes::Hash;
+use crate::util::test_utils::key::make_test_pubkey;
 use crate::util::test_utils::*;
 
 /// Open a channel through the node-stored path and validate era-A's
@@ -188,6 +189,172 @@ fn rail_lock_keeps_the_validated_new_era_commitment_and_the_close_signs_it() {
         res.is_ok(),
         "the checked close must sign the new-era commitment, got {:?}",
         res.err().map(|e| e.message().to_string())
+    );
+}
+
+/// The non-initiator's parked-splice sequence, as CLN drove it
+/// (`tests_pyln/test_2612_splicefamily_shutdown_negotiation_b.py::test_parked_then_splice_signed`,
+/// parity campaign 2026-12-23, re-run 2026-12-25 with the signer log kept):
+/// the new era's counterparty commitment is signed at the SAME number as the
+/// retiring era's; the peer never advances it; the splice locks; a mutual
+/// close follows. The signer must check that close against the counterparty's
+/// real new-era commitment - the one it just signed.
+#[test]
+fn rail_parked_splice_mutual_close_uses_the_resigned_counterparty_commitment() {
+    let node_ctx = test_node_ctx(0);
+    let node = &node_ctx.node;
+    let mut chan_ctx = test_chan_ctx(&node_ctx, 1, 1_000_000);
+    let channel_id = chan_ctx.channel_id.clone();
+    {
+        let mut tx_ctx = TestFundingTxContext::new();
+        tx_ctx.add_wallet_input(&node_ctx, SpendType::P2wpkh, 1, 3_000_000);
+        tx_ctx.add_wallet_output(&node_ctx, SpendType::P2wpkh, 1, 1_999_000);
+        let outpoint_ndx = tx_ctx.add_channel_outpoint(&node_ctx, &chan_ctx, 1_000_000);
+        let tx = tx_ctx.to_tx();
+        funding_tx_setup_channel(&node_ctx, &mut chan_ctx, &tx, outpoint_ndx);
+    }
+    open_with_era_a_pending(&node_ctx, &mut chan_ctx);
+
+    // era A: the counterparty's #0 is signed (the live request order was
+    // ValidateCommitmentTx, SignRemoteCommitmentTx) - so the era's counterparty
+    // number has advanced to 1 before the splice
+    let cp_point = make_test_pubkey(0x11);
+    node.with_channel(&channel_id, |chan| {
+        chan.sign_counterparty_commitment_tx_phase2(
+            chan.setup.funding_outpoint,
+            &cp_point,
+            0,
+            253,
+            chan.setup.channel_value_sat - 1000,
+            0,
+            vec![],
+            vec![],
+        )?;
+        Ok(())
+    })
+    .expect("era-A counterparty #0");
+
+    // the splice: re-setup (the retiring era's commitments are snapshotted
+    // away), then the new era's #0 signed at the same number
+    let old_setup = chan_ctx.setup.clone();
+    let mut tx_ctx = TestFundingTxContext::new();
+    tx_ctx.inputs.push(bitcoin::TxIn {
+        previous_output: old_setup.funding_outpoint,
+        script_sig: bitcoin::ScriptBuf::new(),
+        sequence: bitcoin::Sequence::MAX,
+        witness: bitcoin::Witness::default(),
+    });
+    chan_ctx.setup.channel_value_sat += 95_450;
+    chan_ctx.setup.push_value_msat = 50_000 * 1000;
+    let vout = tx_ctx.add_channel_outpoint(&node_ctx, &chan_ctx, chan_ctx.setup.channel_value_sat);
+    let splice_tx = tx_ctx.to_tx();
+    assert!(funding_tx_setup_channel(&node_ctx, &mut chan_ctx, &splice_tx, vout).is_none());
+
+    let cv = chan_ctx.setup.channel_value_sat;
+    let (to_holder, to_cp) = (cv - 3755 - 50_000, 50_000);
+    let cp_point_b = make_test_pubkey(0x22);
+    node.with_channel(&channel_id, |chan| {
+        chan.sign_counterparty_commitment_tx_phase2(
+            chan.setup.funding_outpoint,
+            &cp_point_b,
+            0,
+            3755,
+            to_holder,
+            to_cp,
+            vec![],
+            vec![],
+        )?;
+        Ok(())
+    })
+    .expect("era-B counterparty #0 (same-number re-sign)");
+
+    // our own #0 of the new era, then the lock (the aggravated shape: the
+    // validated commitment is pending at lock)
+    let mut ctx =
+        channel_commitment(&node_ctx, &chan_ctx, 0, 3755, to_holder, to_cp, vec![], vec![]);
+    let (sig, htlc_sigs) = counterparty_sign_holder_commitment(&node_ctx, &chan_ctx, &mut ctx);
+    node.with_channel(&channel_id, |chan| {
+        chan.validate_holder_commitment_tx_phase2(
+            chan.setup.funding_outpoint,
+            0,
+            3755,
+            to_holder,
+            to_cp,
+            vec![],
+            vec![],
+            &sig,
+            &htlc_sigs,
+        )
+    })
+    .expect("validate era-B #0");
+    node.with_channel(&channel_id, |chan| {
+        chan.activate_initial_commitment()?;
+        let outpoint = chan.setup.funding_outpoint;
+        chan.confirm_funding_locked(&outpoint)?;
+        Ok(())
+    })
+    .expect("activate + lock era B");
+
+    // after the lock the counterparty slot holds the commitment we signed -
+    // not the synthetic baseline, and not nothing
+    let (estate, setup) = node
+        .with_channel(&channel_id, |chan| Ok((chan.enforcement_state.clone(), chan.setup.clone())))
+        .unwrap();
+    let cp_info = estate
+        .current_counterparty_commit_info
+        .as_ref()
+        .expect("the signed new-era counterparty commitment is recorded (was: missing)");
+    assert_eq!(cp_info.to_broadcaster_value_sat, to_cp, "the real split, not a baseline");
+    assert_eq!(cp_info.to_countersigner_value_sat, to_holder);
+    assert_eq!(cp_info.feerate_per_kw, 3755);
+
+    // a mutual close against the real values is accepted (the funder - us -
+    // pays the closing fee; the closee gets exactly its balance)
+    let holder_wallet_path_hint = vls_common::to_derivation_path(&[7u32]);
+    let holder_script = bitcoin::Address::p2wpkh(
+        &node.get_wallet_pubkey(&holder_wallet_path_hint).unwrap(),
+        bitcoin::Network::Testnet,
+    )
+    .script_pubkey();
+    let cp_script = bitcoin::Address::p2wpkh(
+        &bitcoin::CompressedPublicKey(make_test_pubkey(0x33)),
+        bitcoin::Network::Testnet,
+    )
+    .script_pubkey();
+    let closing_fee_sat = 2531; // 674 wu at 3755 sat/kwu
+    let validator = node.with_channel(&channel_id, |chan| Ok(chan.validator())).unwrap();
+    validator
+        .validate_mutual_close_tx(
+            &**node,
+            &setup,
+            &estate,
+            to_holder - closing_fee_sat,
+            to_cp,
+            &Some(holder_script.clone()),
+            &Some(cp_script.clone()),
+            &holder_wallet_path_hint,
+        )
+        .expect("a mutual close that pays each side its new-era balance");
+
+    // ... and one that underpays the COUNTERPARTY by more than the policy
+    // epsilon (10_000 sat) is refused: the holder is the funder here, and the
+    // signer checks exactly the side that is not paying the fee, against the
+    // commitments it holds for the counterparty.
+    let res = validator.validate_mutual_close_tx(
+        &**node,
+        &setup,
+        &estate,
+        to_holder - closing_fee_sat,
+        to_cp - 20_000,
+        &Some(holder_script),
+        &Some(cp_script),
+        &holder_wallet_path_hint,
+    );
+    let err = res.expect_err("a close that underpays the counterparty must be refused");
+    assert!(
+        err.to_string().contains("to_counterparty_value"),
+        "refused for the counterparty's value, got {}",
+        err
     );
 }
 
