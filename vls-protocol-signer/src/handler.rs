@@ -348,7 +348,9 @@ impl HandlerBuilder {
         let config = NodeConfig::new(self.network);
 
         let persister = self.services.persister.clone();
-        let nodes = persister.get_nodes().expect("get_nodes");
+        let nodes = persister
+            .get_nodes()
+            .map_err(|e| Error::Signing(Status::internal(format!("persisted state unreadable: {e}"))))?;
         let node = if nodes.is_empty() {
             let node = Arc::new(Node::new(config, &self.seed, vec![], self.services));
             info!("New node {}", node.get_id());

@@ -285,7 +285,7 @@ fn routed_payments_survive_restart_between_sign_and_replay() {
     chan.revoke_previous_holder_commitment(1).expect("router revokes");
 
     let (live_payments, live_excess, live_invoices, live_issued) = state_snapshot(&node);
-    let (p1, _e1, _i1, is1) = state_snapshot(&node1);
+    let (p1, _e1, _i1, _is1) = state_snapshot(&node1);
     assert!(
         live_payments.contains_key(&hash.0.to_vec()) || p1.contains_key(&hash.0.to_vec()),
         "fixture: the flow must have applied the routed payment on at least one side"
@@ -352,6 +352,156 @@ fn routed_payments_survive_restart_between_sign_and_replay() {
     }
 }
 
+/// Restart + replay: the SAME requests, re-presented to the restored
+/// signer after a crash-faithful restart, must get the same answers as
+/// the live signer gives its own retransmits, and must not advance the
+/// state. The retransmit window is BOLT #2's re-presentation of the last
+/// commitment (num == next-1) and the non-advance revoke branch.
+#[test]
+fn replay_after_restart_gives_the_same_answers_and_does_not_advance_state() {
+    let (persister, node_services) = kvv_services_router([5u8; 16]);
+    let (persister1, node1_services) = kvv_services([6u8; 16]);
+    let node = fresh_node(TEST_NODE_CONFIG, TEST_SEED[0], node_services.clone());
+    let node1 = fresh_node(TEST_NODE_CONFIG, TEST_SEED[1], node1_services.clone());
+
+    // The payment flow, mirroring the F-Q4-1 rail (router pays 20_000 sat
+    // to the payee's invoice, through commitment 1).
+    let preimage = PaymentPreimage([9u8; 32]);
+    let hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+    let raw = build_raw_bolt11(&hash, 20_000_000);
+    node1.sign_bolt11_invoice(raw.clone()).expect("hsmd invoice sign");
+    let invoice = throwaway_signed_invoice(raw);
+    node.add_invoice(invoice).expect("add invoice");
+
+    let (id, _) = node.new_channel_with_random_id(&node).expect("new channel");
+    let (id1, _) = node1.new_channel_with_random_id(&node1).expect("new channel");
+    let points =
+        node.get_channel(&id).unwrap().lock().unwrap().get_channel_basepoints();
+    let points1 = node1
+        .get_channel(&id1)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .get_channel_basepoints();
+    let path = DerivationPath::master();
+    let mut chan = node
+        .setup_channel(id.clone(), None, make_test_channel_setup_with_points(true, points1), &path)
+        .expect("setup channel");
+    let mut chan1 = node1
+        .setup_channel(id1.clone(), None, make_test_channel_setup_with_points(false, points), &path)
+        .expect("setup channel");
+    next_state(&mut chan, &mut chan1, 0, 2_999_000, 0, vec![], vec![]);
+
+    let offered = vec![make_htlc(hash, 20_000, 1000)];
+    let point = chan.get_per_commitment_point(1).unwrap();
+    let (sig, htlc_sigs) = chan1
+        .sign_counterparty_commitment_tx_phase2(
+            chan1.setup.funding_outpoint,
+            &point,
+            1,
+            0,
+            0,
+            2_979_000,
+            offered.clone(),
+            vec![],
+        )
+        .expect("payee signs commitment 1");
+    chan.validate_holder_commitment_tx_phase2(
+        chan.setup.funding_outpoint,
+        1,
+        0,
+        2_979_000,
+        0,
+        offered,
+        vec![],
+        &sig,
+        &htlc_sigs,
+    )
+    .expect("router validates holder commitment 1");
+    chan.revoke_previous_holder_commitment(1).expect("router revokes");
+
+    // The LIVE signer's answers to the retransmits (the clones are the
+    // live signer state; the node's channel slots hold only the setup-time
+    // state in this fixture — the production slot is mutated in place,
+    // which the persisted entries reflect either way).
+    let live_replay = (
+        chan1
+            .sign_counterparty_commitment_tx_phase2(
+                chan1.setup.funding_outpoint,
+                &point,
+                1,
+                0,
+                0,
+                2_979_000,
+                vec![make_htlc(hash, 20_000, 1000)],
+                vec![],
+            ),
+        chan.revoke_previous_holder_commitment(1),
+    );
+    let live_nums = (
+        chan.enforcement_state.next_holder_commit_num,
+        chan1.enforcement_state.next_counterparty_commit_num,
+    );
+
+    // Crash-faithful restore of both signers.
+    drop(chan);
+    drop(chan1);
+    drop(node);
+    drop(node1);
+    let node2 = crash_restore(&persister, node_services, TEST_SEED[0]);
+    let node1r = crash_restore(&persister1, node1_services, TEST_SEED[1]);
+
+    // The restored signer answers the same retransmits.
+    let restored_replay = node1r.with_channel(&id1, |chan1r| {
+        let sig = chan1r.sign_counterparty_commitment_tx_phase2(
+            chan1r.setup.funding_outpoint,
+            &point,
+            1,
+            0,
+            0,
+            2_979_000,
+            vec![make_htlc(hash, 20_000, 1000)],
+            vec![],
+        );
+        let nums = chan1r.enforcement_state.next_counterparty_commit_num;
+        Ok((sig, nums))
+    });
+    let restored_router_replay = node2.with_channel(&id, |chanr| {
+        let rev = chanr.revoke_previous_holder_commitment(1);
+        let nums = chanr.enforcement_state.next_holder_commit_num;
+        Ok((rev, nums))
+    });
+
+    // Same answers.
+    match (&live_replay.0, &restored_replay.as_ref().unwrap().0) {
+        (Ok((ls, lhs)), Ok((rs, rhs))) => {
+            assert_eq!(ls, rs, "the re-presented commitment signature must be identical after the restart");
+            assert_eq!(lhs, rhs, "the re-presented HTLC signatures must be identical after the restart");
+        }
+        (Err(le), Err(re)) => assert_eq!(
+            le.message(),
+            re.message(),
+            "the re-presented commitment must be refused the same way after the restart"
+        ),
+        (l, r) => panic!("F-Q4-5: the restored signer answered differently from the live signer: live={l:?} restored={r:?}"),
+    }
+    match (&live_replay.1, &restored_router_replay.as_ref().unwrap().0) {
+        (Ok(l), Ok(r)) => assert_eq!(l, r, "the re-presented revocation must return the same (point, secret) after the restart"),
+        (Err(le), Err(re)) => assert_eq!(le.message(), re.message(), "the re-presented revocation must be refused the same way after the restart"),
+        (l, r) => panic!("F-Q4-5: the restored signer answered differently on the revoke: live={l:?} restored={r:?}"),
+    }
+
+    // And the state must not have advanced.
+    let restored_nums = (
+        restored_router_replay.as_ref().unwrap().1,
+        restored_replay.as_ref().unwrap().1,
+    );
+    assert_eq!(
+        live_nums, restored_nums,
+        "a replayed request must not advance the restored signer's state"
+    );
+}
+
 /// Entries as earlier commits wrote them — no `payments`, no
 /// `excess_amount` fields — must still load and restore (the M3 migration
 /// shape: a stable-baseline signer's datadir restored against the
@@ -363,7 +513,7 @@ fn entries_from_before_the_ledger_was_persisted_still_restore() {
     use lightning_signer::persist::model::NodeEntry;
     use vls_persist::model::NodeStateEntry;
 
-    let (persister, services) = kvv_services([4u8; 16]);
+    let (_persister, services) = kvv_services([4u8; 16]);
     let node = fresh_node(TEST_NODE_CONFIG, TEST_SEED[1], services.clone());
 
     // The current entry, stripped back to the pre-Q4 shape.
@@ -398,7 +548,8 @@ fn entries_from_before_the_ledger_was_persisted_still_restore() {
         old_entry.fee_velocity_control.into(),
         old_entry.dbid_high_water_mark,
         vec![],
-    );
+    )
+    .expect("restore from a pre-Q4 entry");
     let node_entry = NodeEntry {
         key_derivation_style: TEST_NODE_CONFIG.key_derivation_style as u8,
         network: TEST_NODE_CONFIG.network.to_string(),
@@ -410,5 +561,96 @@ fn entries_from_before_the_ledger_was_persisted_still_restore() {
     assert_eq!(
         r_excess, 0,
         "pre-Q4 entries carry no excess register; restore keeps the pre-Q4 value (0)"
+    );
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Corrupted persisted entries must be REFUSED — `get_nodes` returns Err —
+/// never panic, and never fall back to an empty signer state. Structural
+/// corruption (invalid JSON) is caught by the deserializer; semantic
+/// corruption (valid JSON, wrong key length) is caught by the restore
+/// path, which now returns Err instead of panicking (Q4, Ops #183).
+/// vlsd's handler build maps the Err to a startup failure — a corrupted
+/// datadir can never come up as an empty signer.
+#[test]
+fn corrupted_entries_are_refused_never_reset_to_empty() {
+    use vls_persist::kvv::KVVStore;
+
+    let (persister, services) = kvv_services([7u8; 16]);
+    let node = fresh_node(TEST_NODE_CONFIG, TEST_SEED[1], services.clone());
+    let node_id = node.get_id();
+    let state_key = format!("node/state/{}", hex_encode(&node_id.serialize()));
+    drop(node);
+
+    // Control: the honest store round-trips.
+    let good = persister.get(&state_key).expect("control read").expect("state present");
+    assert!(!good.1.is_empty(), "fixture: the state value must be non-empty");
+    assert!(persister.get_nodes().is_ok(), "fixture: the honest store must load");
+
+    // Structural corruption: a truncated (non-empty, invalid) JSON value.
+    let truncated: Vec<u8> = good.1[..good.1.len() / 2].to_vec();
+    persister.put(&state_key, truncated).expect("write truncated");
+    assert!(
+        persister.get_nodes().is_err(),
+        "a truncated node-state entry must be refused (Err), not silently accepted"
+    );
+
+    // Structural corruption: a wrong-shaped JSON value.
+    persister.put(&state_key, b"[1,2,3]".to_vec()).expect("write wrong shape");
+    assert!(
+        persister.get_nodes().is_err(),
+        "a wrong-shaped node-state entry must be refused (Err)"
+    );
+
+    // Structural corruption: a byte flipped to break the JSON.
+    let mut flipped = good.1.clone();
+    flipped[0] = b'x';
+    persister.put(&state_key, flipped).expect("write flipped");
+    assert!(
+        persister.get_nodes().is_err(),
+        "a byte-flipped node-state entry must be refused (Err)"
+    );
+
+    // Semantic corruption: valid JSON, an invoice key of the wrong length.
+    // This must reach the restore path's explicit refusal, not a panic and
+    // not an empty state. Built surgically from the real entry so the
+    // value stays a valid PaymentState and only the KEY is corrupted.
+    let invoice = throwaway_signed_invoice(build_raw_bolt11(
+        &PaymentHash(sha256::Hash::hash(&[11u8; 32]).to_byte_array()),
+        20_000_000,
+    ));
+    let node2 = fresh_node(TEST_NODE_CONFIG, TEST_SEED[1], services.clone());
+    node2.add_invoice(invoice).expect("fixture: add invoice");
+    let guard = node2.get_state();
+    let entry = vls_persist::model::NodeStateEntry::from(&*guard);
+    drop(guard);
+    let mut json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["invoices"].as_array().unwrap().len(), 1, "fixture: one invoice");
+    json["invoices"][0][0] = serde_json::Value::String("aabb".to_string()); // 2 bytes
+    let short_key_state = serde_json::to_vec(&json).unwrap();
+    persister.put(&state_key, short_key_state).expect("write semantic");
+    let res = persister.get_nodes();
+    assert!(
+        res.is_err(),
+        "a semantically corrupted node-state entry (short key) must be refused (Err)"
+    );
+    match &res {
+        Err(e) => assert!(
+            e.to_string().contains("32 byte PaymentHash"),
+            "the refusal must be the restore path's explicit key-length refusal, got: {e}"
+        ),
+        Ok(_) => unreachable!(),
+    }
+
+    // A node entry whose NETWORK is garbage must also refuse (restore_node).
+    let entry_key = format!("node/entry/{}", hex_encode(&node_id.serialize()));
+    let bad_network = r#"{"key_derivation_style":0,"network":"not-a-network"}"#;
+    persister.put(&entry_key, bad_network.as_bytes().to_vec()).expect("write bad network");
+    assert!(
+        persister.get_nodes().is_err(),
+        "a node entry with a garbage network must be refused (Err)"
     );
 }

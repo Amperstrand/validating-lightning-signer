@@ -404,7 +404,11 @@ impl NodeState {
         }
     }
 
-    /// Restore a state from persistence
+    /// Restore a state from persistence.
+    ///
+    /// Corrupted entries (keys of the wrong length) are REFUSED with an
+    /// error, never a panic and never a silent fallback to an empty state
+    /// (Q4, Ops #183).
     pub fn restore(
         invoices_v: Vec<(Vec<u8>, PaymentState)>,
         issued_invoices_v: Vec<(Vec<u8>, PaymentState)>,
@@ -415,51 +419,39 @@ impl NodeState {
         fee_velocity_control: VelocityControl,
         dbid_high_water_mark: u64,
         allowlist: Vec<Allowable>,
-    ) -> Self {
-        // the try_into must succeed, because we persisted hashes of the right length
+    ) -> Result<Self, Status> {
+        let to_hash32 = |k: Vec<u8>, what: &str| -> Result<PaymentHash, Status> {
+            let bytes: [u8; 32] = k
+                .try_into()
+                .map_err(|_| {
+                    invalid_argument(format!(
+                        "{what} should have been persisted from 32 byte PaymentHash"
+                    ))
+                })?;
+            Ok(PaymentHash(bytes))
+        };
         let invoices = invoices_v
             .into_iter()
-            .map(|(k, v)| {
-                (
-                    PaymentHash(k.try_into().expect(
-                        "invoice keys should have been persisted from 32 byte PaymentHash",
-                    )),
-                    v.into(),
-                )
-            })
-            .collect();
+            .map(|(k, v)| Ok((to_hash32(k, "invoice keys")?, v.into())))
+            .collect::<Result<Map<PaymentHash, PaymentState>, Status>>()?;
         let issued_invoices = issued_invoices_v
             .into_iter()
-            .map(|(k, v)| {
-                (
-                    PaymentHash(k.try_into().expect(
-                        "issued_invoices keys should have been persisted from 32 byte PaymentHash",
-                    )),
-                    v.into(),
-                )
-            })
-            .collect();
+            .map(|(k, v)| Ok((to_hash32(k, "issued_invoices keys")?, v.into())))
+            .collect::<Result<Map<PaymentHash, PaymentState>, Status>>()?;
         // The routed-payment ledger as persisted (Q4, Ops #183). Entries
         // written before the ledger was persisted carry no payments here;
         // their per-hash records are rebuilt from the channel state by
         // `Channel::restore_payments` after the node is constructed.
         let mut payments: Map<PaymentHash, RoutedPayment> = payments_v
             .into_iter()
-            .map(|(k, v)| {
-                (
-                    PaymentHash(k.try_into().expect(
-                        "payments keys should have been persisted from 32 byte PaymentHash",
-                    )),
-                    v,
-                )
-            })
-            .collect();
+            .map(|(k, v)| Ok((to_hash32(k, "payments keys")?, v)))
+            .collect::<Result<Map<PaymentHash, RoutedPayment>, Status>>()?;
         for preimage in preimages {
             let hash = PaymentHash(Sha256Hash::hash(&preimage).to_byte_array());
             let entry = payments.entry(hash).or_insert_with(|| RoutedPayment::new());
             entry.preimage = Some(PaymentPreimage(preimage));
         }
-        NodeState {
+        Ok(NodeState {
             invoices,
             issued_invoices,
             payments,
@@ -470,7 +462,7 @@ impl NodeState {
             last_summary: String::new(),
             dbid_high_water_mark,
             allowlist: allowlist.into_iter().collect(),
-        }
+        })
     }
 
     fn with_log_prefix(
@@ -1433,15 +1425,24 @@ impl Node {
         seed: &[u8],
         services: NodeServices,
         state: NodeState,
-    ) -> Arc<Node> {
+    ) -> Result<Arc<Node>, Status> {
         let (keys_manager, node_id) = Self::make_keys_manager(&node_config, seed, &services);
         if node_id != *expected_node_id {
-            panic!("persisted node_id mismatch: expected {} got {}", expected_node_id, node_id);
+            return Err(invalid_argument(format!(
+                "persisted node_id mismatch: expected {} got {}",
+                expected_node_id, node_id
+            )));
         }
         let (mut tracker, listener_entries) = services
             .persister
             .get_tracker(node_id.clone(), services.validator_factory.clone())
-            .expect("Persist::new_tracker/update_tracker should have stored a ChainTracker retrievable by Persist::get_tracker for every NodeId returned by Persist::get_nodes");
+            .map_err(|e| {
+                internal_error(format!(
+                    "Persist::new_tracker/update_tracker should have stored a ChainTracker \
+                     retrievable by Persist::get_tracker for every NodeId returned by \
+                     Persist::get_nodes: {e}"
+                ))
+            })?;
         tracker.trusted_oracle_pubkeys = services.trusted_oracle_pubkeys.clone();
 
         tracker.set_allow_deep_reorgs(node_config.allow_deep_reorgs);
@@ -1456,7 +1457,12 @@ impl Node {
 
         for (channel_id0, channel_entry) in persister
             .get_node_channels(&node_id)
-            .expect("Persist::new_channel/update_channel should have stored ChannelEntry values retrievable by Persist::get_node_channels")
+            .map_err(|e| {
+                internal_error(format!(
+                    "Persist::new_channel/update_channel should have stored ChannelEntry values \
+                     retrievable by Persist::get_node_channels: {e}"
+                ))
+            })?
         {
             let mut channels = node.channels.lock().unwrap();
             let channel_id = channel_entry.id;
@@ -1490,10 +1496,14 @@ impl Node {
                     let funding_outpoint = setup.funding_outpoint;
                     // Clone the matching monitor from the chaintracker's listeners.
                     // Tracker is persisted with node, so this should not fail.
-                    let (tracker_state, tracker_slot) =
-                        listeners.remove(&funding_outpoint).unwrap_or_else(|| {
-                            panic!("tracker not found for point {}", setup.funding_outpoint)
-                        });
+                    let (tracker_state, tracker_slot) = listeners
+                        .remove(&funding_outpoint)
+                        .ok_or_else(|| {
+                            internal_error(format!(
+                                "tracker not found for point {}",
+                                setup.funding_outpoint
+                            ))
+                        })?;
                     let monitor_base = ChainMonitorBase::new_from_persistence(
                         funding_outpoint.clone(),
                         tracker_state,
@@ -1546,9 +1556,12 @@ impl Node {
             node.keys_manager.increment_channel_id_child_index();
         }
         if !listeners.is_empty() {
-            panic!("some chain tracker listeners were not restored: {:?}", listeners);
+            return Err(internal_error(format!(
+                "some chain tracker listeners were not restored: {:?}",
+                listeners
+            )));
         }
-        node
+        Ok(node)
     }
 
     fn new_full(
@@ -1951,24 +1964,43 @@ impl Node {
         seed: &[u8],
         services: NodeServices,
     ) -> Result<Arc<Node>, Status> {
-        let network = Network::from_str(node_entry.network.as_str())
-            .expect("NodeEntry.network should have been persisted from a valid Network");
+        let network = Network::from_str(node_entry.network.as_str()).map_err(|_| {
+            invalid_argument(format!(
+                "NodeEntry.network should have been persisted from a valid Network: {}",
+                node_entry.network
+            ))
+        })?;
         let allow_deep_reorgs = if network == Network::Testnet { true } else { false };
         let key_derivation_style = KeyDerivationStyle::try_from(node_entry.key_derivation_style)
-            .expect(
-            "NodeEntry.key_derivation_style should have been persisted from valid KeyDerivationStyle",
-        );
+            .map_err(|_| {
+                invalid_argument(format!(
+                    "NodeEntry.key_derivation_style should have been persisted from valid \
+                     KeyDerivationStyle: {}",
+                    node_entry.key_derivation_style
+                ))
+            })?;
         let config =
             NodeConfig { network, key_derivation_style, use_checkpoints: true, allow_deep_reorgs };
 
         let persister = services.persister.clone();
         let allowlist: Vec<Allowable> = persister
             .get_node_allowlist(node_id)
-            .expect("Persist::update_node_allowlist should have stored an allowlist retrievable by Persist::get_node_allowlist for every NodeId returned by Persist::get_nodes")
+            .map_err(|e| {
+                internal_error(format!(
+                    "Persist::update_node_allowlist should have stored an allowlist retrievable by \
+                     Persist::get_node_allowlist for every NodeId returned by Persist::get_nodes: \
+                     {e}"
+                ))
+            })?
             .iter()
             .map(|e| Allowable::from_str(e, network))
             .collect::<Result<_, _>>()
-            .expect("Node::update_allowlist should have persisted each Allowable for NodeEntry.network");
+            .map_err(|_| {
+                invalid_argument(
+                    "Node::update_allowlist should have persisted each Allowable for \
+                     NodeEntry.network",
+                )
+            })?;
 
         let mut state = node_entry.state;
 
@@ -1979,8 +2011,7 @@ impl Node {
             state.payments.insert(*h, RoutedPayment::new());
         }
 
-        let node = Node::new_from_persistence(config, node_id, seed, services, state);
-        assert_eq!(&node.get_id(), node_id);
+        let node = Node::new_from_persistence(config, node_id, seed, services, state)?;
         info!("Restore node {} on {}", node_id, config.network);
         if let Some((height, _hash, filter_header, header)) = get_latest_checkpoint(network) {
             let mut tracker = node.get_tracker();
