@@ -906,6 +906,9 @@ impl Channel {
         );
 
         trace_enforcement_state!(self);
+        // The payment ledger moved with this signature: record it before
+        // the reply leaves (Q4, Ops #183 — F-Q4-1).
+        node.persist_state(&*state)?;
         self.persist()?;
         Ok((sig, htlc_sigs))
     }
@@ -1450,6 +1453,10 @@ impl Channel {
         );
 
         trace_enforcement_state!(self);
+        // The revocation secret leaves with this reply and the payment
+        // ledger moved with it: record the state before the reply leaves
+        // (Q4, Ops #183 — F-Q4-1).
+        node.persist_state(&*state)?;
         self.persist()?;
         Ok((next_holder_commitment_point, maybe_old_secret))
     }
@@ -3478,6 +3485,9 @@ impl Channel {
         );
 
         trace_enforcement_state!(self);
+        // The payment ledger moved with this signature: record it before
+        // the reply leaves (Q4, Ops #183 — F-Q4-1).
+        node.persist_state(&*state)?;
         self.persist()?;
 
         Ok(sig)

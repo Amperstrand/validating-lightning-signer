@@ -408,6 +408,7 @@ impl NodeState {
     pub fn restore(
         invoices_v: Vec<(Vec<u8>, PaymentState)>,
         issued_invoices_v: Vec<(Vec<u8>, PaymentState)>,
+        payments_v: Vec<(Vec<u8>, RoutedPayment)>,
         preimages: Vec<[u8; 32]>,
         excess_amount: u64,
         velocity_control: VelocityControl,
@@ -438,15 +439,26 @@ impl NodeState {
                 )
             })
             .collect();
-        let payments = preimages
+        // The routed-payment ledger as persisted (Q4, Ops #183). Entries
+        // written before the ledger was persisted carry no payments here;
+        // their per-hash records are rebuilt from the channel state by
+        // `Channel::restore_payments` after the node is constructed.
+        let mut payments: Map<PaymentHash, RoutedPayment> = payments_v
             .into_iter()
-            .map(|preimage| {
-                let hash = PaymentHash(Sha256Hash::hash(&preimage).to_byte_array());
-                let mut payment = RoutedPayment::new();
-                payment.preimage = Some(PaymentPreimage(preimage));
-                (hash, payment)
+            .map(|(k, v)| {
+                (
+                    PaymentHash(k.try_into().expect(
+                        "payments keys should have been persisted from 32 byte PaymentHash",
+                    )),
+                    v,
+                )
             })
             .collect();
+        for preimage in preimages {
+            let hash = PaymentHash(Sha256Hash::hash(&preimage).to_byte_array());
+            let entry = payments.entry(hash).or_insert_with(|| RoutedPayment::new());
+            entry.preimage = Some(PaymentPreimage(preimage));
+        }
         NodeState {
             invoices,
             issued_invoices,
@@ -1707,6 +1719,20 @@ impl Node {
         self.node_id
     }
 
+    /// Persist the node state durably (Q4, Ops #183).
+    ///
+    /// The signing paths mutate `NodeState` (`apply_payments`, issued
+    /// invoices) and must record it before the reply leaves — a signature
+    /// must not leave for state the signer has not durably recorded. The
+    /// write lands in the request's persister transaction and is flushed to
+    /// the store before the reply is built (see the persistence inventory,
+    /// test-artifacts/vls-qualification-20261226-q4).
+    pub(crate) fn persist_state(&self, state: &NodeState) -> Result<(), Status> {
+        self.persister
+            .update_node(&self.get_id(), state)
+            .map_err(|_| Status::internal("persist node state failed"))
+    }
+
     /// Get suitable node identity string for logging
     pub fn log_prefix(&self) -> String {
         self.get_id().to_string()[0..4].to_string()
@@ -2866,6 +2892,11 @@ impl Node {
         // a keysend.
         if payment_state.amount_msat > 0 {
             state.issued_invoices.insert(hash, payment_state);
+            // The signature for the invoice is about to leave: record the
+            // issued-invoice state before the reply leaves (Q4, Ops #183 —
+            // F-Q4-2; mirrors add_invoice's persist-before-return
+            // convention).
+            self.persist_state(&state)?;
         }
 
         Ok(sig)
@@ -2921,6 +2952,9 @@ impl Node {
 
         if payment_state.amount_msat > 0 {
             state.issued_invoices.insert(payment_hash, payment_state);
+            // Mirror BOLT-11 (Q4, Ops #183 — F-Q4-2): record the issued
+            // invoice before the signature reply leaves.
+            self.persist_state(&state)?;
         }
         Ok(sig)
     }

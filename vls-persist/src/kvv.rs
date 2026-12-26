@@ -308,11 +308,17 @@ impl<S: KVVStore, F: ValueFormat> Persist for KVVPersister<S, F> {
                     .unwrap_or(Ok(Vec::new()))
                     .map_err(|e| Error::SerdeError(format!("Invalid allowlist entry: {}", e)))?;
 
+            let payments = state_entry
+                .payments
+                .iter()
+                .map(|(k, v)| (k.clone(), v.into()))
+                .collect();
             let state = NodeState::restore(
                 state_entry.invoices,
                 state_entry.issued_invoices,
+                payments,
                 state_entry.preimages,
-                0,
+                state_entry.excess_amount,
                 state_entry.velocity_control.into(),
                 state_entry.fee_velocity_control.into(),
                 state_entry.dbid_high_water_mark.into(),

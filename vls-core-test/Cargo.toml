@@ -35,6 +35,10 @@ path = "tests/functional_test.rs"
 name = "splice_restore_test"
 path = "tests/splice_restore_test.rs"
 
+[[test]]
+name = "restore_differential_test"
+path = "tests/restore_differential_test.rs"
+
 [[bench]]
 name = "secp_bench"
 harness = false
