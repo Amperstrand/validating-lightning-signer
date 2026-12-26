@@ -363,6 +363,16 @@
         },
         {
           "action": "shell",
+          "resource": "context-now *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "opencode api get *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
           "resource": "exit *",
           "effect": "allow"
         },
