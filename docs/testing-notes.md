@@ -6,20 +6,38 @@ Amperstrand/lightning-playground#261). Each line cost time once.
 ## Run the suites so that a hang is reported
 
 - `cargo test` has no per-test timeout. A hung test prints nothing and never
-  fails; one deadlock cost most of an hour of a session. `cargo-nextest` is
-  installed on the development box:
+  fails; one deadlock cost most of an hour of a session (2026-12-25). Run the
+  pinned suites with **cargo-nextest** instead: one process per test and a hard
+  per-test timeout from `.config/nextest.toml` (60 s × 5 = **5 minutes**). A
+  hung test is **terminated and named** — `SLOW`, `TERMINATING`, then
+  `TIMEOUT` on its own line — and the run exits 100. `cargo-nextest` is
+  installed on the development box (0.9.143); the timeout was proven to fire on
+  2026-12-26 with a throwaway test that sleeps forever.
 
   ```sh
-  CARGO_TARGET_DIR=/storage/vls-target cargo nextest run -p vls-core --features test_utils --lib
+  export CARGO_TARGET_DIR=/storage/vls-target CARGO_INCREMENTAL=0
+  cargo nextest run -p vls-core --features test_utils --lib                       # unit (727, the splice rails included)
+  cargo nextest run -p vls-core --features test_utils,splice_trace splice_scenario   # scenario (12)
+  (cd vls-core-test && cargo nextest run --test splice_restore_test)             # restore (1)
+  (cd fuzz && RUSTFLAGS=--cfg=fuzzing cargo nextest run)                         # fuzz (73)
+  cargo test --doc                                                               # doctests — nextest does not run them
   ```
 
-  Without it: `timeout 600 cargo test …`.
+- The bound comes from the suites themselves: the slowest of the 813 tests took
+  3.5 s on 2026-12-26 (`chain::tracker::tests::test_retarget`), the next 1.2 s.
+  A test that legitimately needs longer gets a **named override** in
+  `.config/nextest.toml` with its reason — never a higher default. To debug a
+  hung test, run that one test under `cargo test <name>` inside `timeout N`,
+  take the backtrace (below) while it hangs, and read it before stopping it.
+- Plain `cargo test` keeps working and stays what `docs/splice-status.md`'s
+  `[vls]` block names (the status authority). When you use it, bound it:
+  `timeout 900 cargo test …`.
 - On a hang: take a thread backtrace first
   (`gdb -p <pid> -batch -ex 'thread apply all bt'`), then stop the process by
   that pid. Never `pkill -f`.
-- The pinned suite commands are in `docs/splice-status.md` (`[vls]` block):
-  unit, scenario (`splice_trace`), restore (`vls-core-test`), fuzz
-  (`RUSTFLAGS=--cfg=fuzzing`).
+- The same four selections as the `[vls]` block above, in nextest form, are
+  what the qualification sessions run
+  (`lightning-playground:test-artifacts/vls-qualification-20261226-q2/scripts/nextest-suite.sh`).
 - The fuzz seeds are checked in. After changing a seed or the harness model:
   `cd fuzz && RUSTFLAGS=--cfg=fuzzing cargo run --bin gen_corpus`, then expect
   only the files you meant to change.
