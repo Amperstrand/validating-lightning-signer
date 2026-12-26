@@ -1021,6 +1021,10 @@ impl ChainMonitorBase {
         self.get_state().diagnostic(is_closed)
     }
 
+    /// The locked state.
+    ///
+    /// This is the lock guard itself, over a non-reentrant mutex — see
+    /// [`ChainMonitor::get_state`] for the rule.
     pub(crate) fn get_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("lock")
     }
@@ -1051,7 +1055,16 @@ impl ChainMonitor {
         ChainMonitorBase { funding_outpoint: self.funding_outpoint, state: self.state.clone() }
     }
 
-    /// Get the locked state
+    /// Get the locked state.
+    ///
+    /// This returns the **lock guard itself**, over a non-reentrant mutex. Do
+    /// not keep it alive across another call on the same monitor: the second
+    /// call waits for the first guard to drop, and the thread waits on
+    /// itself — a test deadlocked on exactly that on 2026-12-25, and nothing
+    /// reported it. A clone of this monitor, and what `as_base()` returns,
+    /// share the same lock. Scope the guard (`{ let s = m.get_state(); … }`)
+    /// or clone what is needed out of it (`State` is `Clone`) before the next
+    /// call.
     pub fn get_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("lock")
     }
