@@ -7,9 +7,9 @@ cache:
 
 variables:
   # rustup precedence is: RUSTUP_TOOLCHAIN env > rust-toolchain.toml >
-  # default. The root rust-toolchain.toml pins 1.98, which silently
+  # default. The root rust-toolchain.toml pins 1.99.0, which silently
   # reroutes any image whose cargo is a rustup shim (the official rust
-  # images): rust-msrv(*) would test 1.98 instead of 1.85.0, and the
+  # images): rust-msrv(*) would test 1.99.0 instead of 1.85.0, and the
   # nightly jobs (fuzz -Z flags, embedded alloc_error_handler) would
   # break on stable. Jobs whose image deliberately differs set
   # RUSTUP_TOOLCHAIN explicitly (#23).

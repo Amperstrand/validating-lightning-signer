@@ -6,7 +6,7 @@
 # (see fuzz/README.md; without the flag these tests fail "commit sig
 # verify failed", which is the invocation, not a regression).
 #
-# Toolchain pin: rust 1.98.1 stable (validated with this replay).
+# Toolchain pin: rust 1.99.0 stable (validated with this replay).
 name: splice-fuzz
 
 on:
@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.99.0
 
       - uses: Swatinem/rust-cache@v2
         with:

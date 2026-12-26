@@ -6,7 +6,7 @@
 # ladder is a manual/scheduled job and never runs per-PR.
 #
 # Toolchain pins (deliberate bumps only):
-#   - rust 1.98.1 stable (MSRV 1.85, workspace rust-version)
+#   - rust 1.99.0 stable (MSRV 1.85, workspace rust-version)
 #   - txoo 4220cf69e56961dd766f3bcb0de7158fd9188562 (= release 0.10.0,
 #     satisfies the workspace [patch.crates-io] path pin)
 name: splice-ci
@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.99.0
 
       # The workspace [patch.crates-io] resolves txoo from a sibling
       # checkout; pin the exact revision the suites are validated on.
