@@ -1432,8 +1432,18 @@ impl Validator for SimpleValidator {
         if *recomposed_tx != *tx {
             debug!("ORIGINAL_TX={:#?}", &tx);
             debug!("RECOMPOSED_TX={:#?}", &recomposed_tx);
-            // this actually covers a few policies, not just format
-            policy_err!(self, "policy-onchain-format-standard", "recomposed tx mismatch");
+            // Not a demotable policy. A mutual close is the one transaction the
+            // host cannot replace with the signer's own validated version: the
+            // peer has already signed this exact transaction. A signature over
+            // anything else is unusable by construction - the host rejects it,
+            // warns the peer and retries forever (on the permissive arm,
+            // 2026-12-26, `option_simple_close` hung a node for the whole
+            // per-test bound). Refuse, on every arm. This also covers a few
+            // policies, not just format.
+            return Err(policy_error(
+                "policy-onchain-format-standard",
+                format!("{}: recomposed tx mismatch", short_function!()),
+            ));
         }
 
         *debug_on_return = false; // don't debug when we succeed
