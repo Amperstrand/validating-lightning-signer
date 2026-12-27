@@ -654,3 +654,272 @@ fn corrupted_entries_are_refused_never_reset_to_empty() {
         "a node entry with a garbage network must be refused (Err)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Q4 §D — BackupPersister on the live store shape (Ops #183).
+//
+// The module's own unit tests (vls-persist/src/backup_persister.rs) exercise
+// the composite against an in-memory TestPersister whose `recovery_required`
+// returns true when empty. The production datadir adapter (`KVVPersister`
+// over the redb store vlsd opens under the signer datadir — vlsd
+// signer.rs:190/194) never overrode `recovery_required`, so the trait
+// default (`false`) applied and the composite could never enter recovery
+// with the live store shape. Rail 1 encodes that gap RED-first; the fix
+// (F-Q4-6) overrides `recovery_required` on KVVPersister.
+//
+// F-Q4-6b (classified, owner-gated): with recovery_required honest, the
+// composite's write gating (`main_is_ready`) routes a FRESH signer's
+// writes to the backup only until the first restore-sync — a fresh main
+// is indistinguishable from a lost main. Coherent with the documented
+// "prevent writes while main requires recovery" design, degenerate for
+// fresh setups (a backup loss in the first process's window loses
+// everything, and main never sees the first process's writes). Rail 2
+// encodes the actual behavior; no production wiring of BackupPersister
+// exists in this tree (grep: definition + unit tests only), so this is a
+// latent design note, not a live-signer defect.
+//
+// Every phase boundary DROPS the node and the composite and REOPENS the
+// datadirs from their paths: each phase reads exactly what the previous
+// phase left on disk — the same crash-faithful rule as the rails above
+// (redb allows one open handle per datadir per process).
+// ---------------------------------------------------------------------------
+
+mod backup_rails {
+    use super::*;
+    use std::path::Path;
+    use tempfile::TempDir;
+    use vls_persist::backup_persister::BackupPersister;
+    use vls_persist::kvv::redb::RedbKVVStore;
+    use vls_persist::kvv::transactional::TransactionalKVVStore;
+    use vls_persist::kvv::KVVStore;
+
+    type DatadirStore = TransactionalKVVStore<RedbKVVStore>;
+    type DatadirPersister = KVVPersister<DatadirStore, JsonFormat>;
+    type DatadirComposite = BackupPersister<DatadirPersister, DatadirPersister>;
+
+    /// The live vlsd shape (signer.rs:190): a transactional commit-log over
+    /// the redb datadir store.
+    fn datadir_persister(dir: &Path) -> DatadirPersister {
+        KVVPersister(TransactionalKVVStore::new(RedbKVVStore::new(dir)), JsonFormat)
+    }
+
+    fn composite_services(
+        main: DatadirPersister,
+        backup: DatadirPersister,
+    ) -> (Arc<DatadirComposite>, NodeServices) {
+        let composite = Arc::new(DatadirComposite::new(main, backup));
+        let services = NodeServices {
+            validator_factory: Arc::new(SimpleValidatorFactory::new()),
+            starting_time_factory: make_genesis_starting_time_factory(bitcoin::Network::Testnet),
+            persister: composite.clone() as Arc<dyn Persist>,
+            clock: Arc::new(StandardClock()),
+            trusted_oracle_pubkeys: vec![],
+        };
+        (composite, services)
+    }
+
+    /// The handler-build sequence of `fresh_node`, against the composite:
+    /// allowlist, node entry + initial state, initial tracker. With the
+    /// F-Q4-6 fix in place, a FRESH composite (empty main datadir) routes
+    /// these writes to the backup only — `main_is_ready()` is false while
+    /// the empty main requires recovery, and nothing calls
+    /// `on_initial_restore` in the first process (F-Q4-6b, see rail 2).
+    /// main is filled by the restore-sync on the next start.
+    fn composite_fresh_node(services: NodeServices) -> Arc<Node> {
+        let node =
+            Arc::new(Node::new(TEST_NODE_CONFIG, TEST_SEED[1].as_bytes(), vec![], services));
+        node.add_allowlist(&vec![]).expect("allowlist");
+        node.get_persister()
+            .new_node(&node.get_id(), &TEST_NODE_CONFIG, &*node.get_state())
+            .expect("new_node");
+        node.get_persister()
+            .new_tracker(&node.get_id(), &node.get_tracker())
+            .expect("new_chain_tracker");
+        node
+    }
+
+    fn apply_persisted_mutations(node: &Arc<Node>, preimage_byte: u8) {
+        let preimage = PaymentPreimage([preimage_byte; 32]);
+        let hash = PaymentHash(sha256::Hash::hash(&preimage.0).to_byte_array());
+        let raw = build_raw_bolt11(&hash, 20_000_000);
+        // add_invoice persists (its own assertion); the hsmd invoice path
+        // persists the issued invoice before its reply (F-Q4-2's fix).
+        node.add_invoice(throwaway_signed_invoice(raw.clone())).expect("add invoice");
+        node.sign_bolt11_invoice(raw).expect("hsmd invoice sign");
+    }
+
+    /// Rail 1 — the recovery leg: with the main datadir LOST (a fresh empty
+    /// datadir in its place), the composite must recover the node from the
+    /// backup datadir, and the restore-sync (`restore_node` →
+    /// `maybe_sync_persister`, on `on_initial_restore`) must repopulate the
+    /// new main datadir.
+    ///
+    /// RED first (2026-12-26): with the live store shape this failed in the
+    /// read route — `KVVPersister` never overrode `recovery_required`, the
+    /// trait default kept `main_is_ready()` true, and the empty main datadir
+    /// was served (no node entry) instead of the backup.
+    #[test]
+    fn backup_persister_recovers_the_node_from_the_backup_datadir() {
+        let main_dir = TempDir::new().expect("main datadir");
+        let backup_dir = TempDir::new().expect("backup datadir");
+
+        // Phase 1 — normal life on (main, backup).
+        let (composite, services) = composite_services(
+            datadir_persister(main_dir.path()),
+            datadir_persister(backup_dir.path()),
+        );
+        let node = composite_fresh_node(services);
+        apply_persisted_mutations(&node, 11);
+        let live = state_snapshot(&node);
+        drop(node);
+        drop(composite);
+
+        // Phase 2 — the main datadir is lost; only the backup survives.
+        let lost_main_dir = TempDir::new().expect("fresh (lost) main datadir");
+        let (composite, services) = composite_services(
+            datadir_persister(lost_main_dir.path()),
+            datadir_persister(backup_dir.path()),
+        );
+        let entries = composite
+            .get_nodes()
+            .expect("the composite must serve the backup datadir when the main is lost");
+        let (nid, entry) = entries.into_iter().next().expect(
+            "F-Q4-6: the composite must route reads to the backup when the main datadir \
+             is empty — the empty main was served instead",
+        );
+        let node = Node::restore_node(&nid, entry, TEST_SEED[1].as_bytes(), services)
+            .expect("restore_node from the backup datadir");
+        let restored = state_snapshot(&node);
+        drop(node);
+        drop(composite);
+
+        assert_eq!(
+            restored, live,
+            "the backup-datadir recovery must carry the whole NodeState (ledger, \
+             excess, invoices, issued invoices)"
+        );
+
+        // Phase 3 — the restore-sync must have repopulated the new main
+        // datadir (read at rest, after the restored process is gone).
+        let main_p = datadir_persister(lost_main_dir.path());
+        let entries = main_p.get_nodes().expect("read the recovered main datadir");
+        assert_eq!(
+            entries.len(),
+            1,
+            "the restore-sync must have written the node entry to the recovered \
+             main datadir"
+        );
+    }
+
+    /// Rail 2 — the fresh-start routing, the recovery convergence, and the
+    /// heal:
+    ///
+    /// 1. a fresh composite (both datadirs empty) routes its writes to the
+    ///    BACKUP only: `main_is_ready()` is false while the empty main
+    ///    "requires recovery", and nothing calls `on_initial_restore` in
+    ///    the first process (F-Q4-6b — the shipped design's fresh-start
+    ///    consequence, owner-gated classification: a backup loss in this
+    ///    window loses everything, because main has nothing);
+    /// 2. the restart recovers from the backup and the restore-sync fills
+    ///    main;
+    /// 3. from then on reads serve main, a wiped backup does not mask it,
+    ///    and the next restore-sync heals the backup.
+    ///
+    /// Guard rail: the post-restore legs are GREEN before and after the
+    /// F-Q4-6 fix. The heal assertion REDs if the restore-sync is skipped
+    /// (mutation-checked by making `on_initial_restore` return false).
+    #[test]
+    fn backup_persister_fresh_start_routes_to_backup_then_converges_on_the_restore() {
+        let main_dir = TempDir::new().expect("main datadir");
+        let backup_dir = TempDir::new().expect("backup datadir");
+
+        // Phase 1 — a fresh signer on (empty main, empty backup).
+        let (composite, services) = composite_services(
+            datadir_persister(main_dir.path()),
+            datadir_persister(backup_dir.path()),
+        );
+        let node = composite_fresh_node(services);
+        apply_persisted_mutations(&node, 12);
+        let live = state_snapshot(&node);
+        drop(node);
+        drop(composite);
+
+        // Phase 2 — the fresh-start write routing, read at rest: the first
+        // process's writes reached the BACKUP; main is still empty.
+        {
+            let main_p = datadir_persister(main_dir.path());
+            let backup_p = datadir_persister(backup_dir.path());
+            assert!(
+                main_p.get_nodes().expect("read main").is_empty(),
+                "F-Q4-6b: a fresh composite writes to the backup only until the \
+                 first restore-sync — main must be empty after the first process"
+            );
+            assert_eq!(
+                backup_p.get_nodes().expect("read backup").len(),
+                1,
+                "the first process's state must have reached the backup datadir"
+            );
+        }
+
+        // Phase 3 — the restart: main is empty, so the composite recovers
+        // from the backup, and the restore-sync fills main.
+        let (composite, services) = composite_services(
+            datadir_persister(main_dir.path()),
+            datadir_persister(backup_dir.path()),
+        );
+        let entries = composite
+            .get_nodes()
+            .expect("the composite must serve the backup while main is empty");
+        let (nid, entry) = entries
+            .into_iter()
+            .next()
+            .expect("the backup datadir holds the first process's node entry");
+        let node = Node::restore_node(&nid, entry, TEST_SEED[1].as_bytes(), services)
+            .expect("restore_node from the backup datadir");
+        assert_eq!(state_snapshot(&node), live, "the recovery must carry the whole NodeState");
+        drop(node);
+        drop(composite);
+
+        // Phase 4 — main is populated by the restore-sync (read at rest).
+        {
+            let main_p = datadir_persister(main_dir.path());
+            assert_eq!(
+                main_p.get_nodes().expect("read the recovered main").len(),
+                1,
+                "the restore-sync must have filled the main datadir"
+            );
+        }
+
+        // Phase 5 — the backup datadir is wiped at rest (process dead).
+        datadir_persister(backup_dir.path())
+            .clear_database()
+            .expect("wipe the backup datadir at rest");
+
+        // Phase 6 — restart over (main, wiped backup): reads must serve
+        // main; the empty backup must not mask it.
+        let (composite, services) = composite_services(
+            datadir_persister(main_dir.path()),
+            datadir_persister(backup_dir.path()),
+        );
+        let entries = composite.get_nodes().expect("the composite must serve main");
+        let (nid, entry) = entries
+            .into_iter()
+            .next()
+            .expect("main holds the node entry — an empty backup must not mask it");
+        let node = Node::restore_node(&nid, entry, TEST_SEED[1].as_bytes(), services)
+            .expect("restore_node from main over the wiped backup");
+        assert_eq!(state_snapshot(&node), live, "the restore must serve main's fresh state");
+        drop(node);
+        drop(composite);
+
+        // Phase 7 — the restore-sync must have healed the backup datadir
+        // (read at rest, after the restored process is gone).
+        let backup_p = datadir_persister(backup_dir.path());
+        assert_eq!(
+            backup_p.get_nodes().expect("read the healed backup").len(),
+            1,
+            "the restore-sync must have written the node entry back to the \
+             backup datadir (on_initial_restore -> maybe_sync_persister)"
+        );
+    }
+}

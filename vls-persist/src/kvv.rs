@@ -340,6 +340,18 @@ impl<S: KVVStore, F: ValueFormat> Persist for KVVPersister<S, F> {
         self.0.clear_database()
     }
 
+    /// F-Q4-6 (Q4, Ops #183): an empty store has nothing to serve, so a
+    /// composite (`BackupPersister`) must recover it from its backup — the
+    /// trait's documented intent. Without this override the trait default
+    /// (`false`) made the recovery branch unreachable with the live datadir
+    /// shape (the module's own unit tests pass only because their
+    /// `TestPersister` overrides it). A read error is NOT reported as
+    /// recovery: this store's reads then fail explicitly (fail closed,
+    /// never silently substituted from the backup).
+    fn recovery_required(&self) -> bool {
+        self.get_prefix("").map(|mut it| it.next().is_none()).unwrap_or(false)
+    }
+
     fn enter(&self) -> Result<(), Error> {
         self.0.enter()
     }

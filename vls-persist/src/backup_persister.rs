@@ -567,26 +567,25 @@ mod tests {
         let main_state = main.state.lock().unwrap();
         let backup_state = backup.state.lock().unwrap();
         let key = format!("node/state/{}", hex::encode(node_id.serialize()));
+        // The wire-format pin: the exact JSON serialization update_node
+        // writes to the backup store. Re-pinned at the Q4 window (Ops
+        // #183): the model gained the F-Q4-1 fields (payments,
+        // excess_amount — commit 41fad206) and the velocity-control
+        // serialization had drifted to bucket_interval/buckets earlier;
+        // the stale pin went unnoticed because vls-persist's own lib
+        // suite is outside the pinned deterministic list.
+        let buckets = "0,".repeat(12).trim_end_matches(',').to_string();
+        let expected = format!(
+            "{{\"invoices\":[],\"issued_invoices\":[],\"payments\":[],\
+             \"excess_amount\":0,\"velocity_control\":{{\"start_sec\":0,\
+             \"bucket_interval\":300,\"buckets\":[{buckets}],\"limit\":0}},\
+             \"fee_velocity_control\":{{\"start_sec\":0,\
+             \"bucket_interval\":300,\"buckets\":[{buckets}],\"limit\":0}},\
+             \"preimages\":[],\"dbid_high_water_mark\":0}}"
+        );
         assert_eq!(
             backup_state.get(&key),
-            Some(&vec![
-                123, 34, 105, 110, 118, 111, 105, 99, 101, 115, 34, 58, 91, 93, 44, 34, 105, 115,
-                115, 117, 101, 100, 95, 105, 110, 118, 111, 105, 99, 101, 115, 34, 58, 91, 93, 44,
-                34, 118, 101, 108, 111, 99, 105, 116, 121, 95, 99, 111, 110, 116, 114, 111, 108,
-                34, 58, 123, 34, 115, 116, 97, 114, 116, 95, 115, 101, 99, 34, 58, 48, 44, 34, 98,
-                117, 99, 107, 101, 116, 95, 105, 110, 116, 101, 114, 118, 97, 108, 34, 58, 51, 48,
-                48, 44, 34, 98, 117, 99, 107, 101, 116, 115, 34, 58, 91, 48, 44, 48, 44, 48, 44,
-                48, 44, 48, 44, 48, 44, 48, 44, 48, 44, 48, 44, 48, 44, 48, 44, 48, 93, 44, 34,
-                108, 105, 109, 105, 116, 34, 58, 48, 125, 44, 34, 102, 101, 101, 95, 118, 101, 108,
-                111, 99, 105, 116, 121, 95, 99, 111, 110, 116, 114, 111, 108, 34, 58, 123, 34, 115,
-                116, 97, 114, 116, 95, 115, 101, 99, 34, 58, 48, 44, 34, 98, 117, 99, 107, 101,
-                116, 95, 105, 110, 116, 101, 114, 118, 97, 108, 34, 58, 51, 48, 48, 44, 34, 98,
-                117, 99, 107, 101, 116, 115, 34, 58, 91, 48, 44, 48, 44, 48, 44, 48, 44, 48, 44,
-                48, 44, 48, 44, 48, 44, 48, 44, 48, 44, 48, 44, 48, 93, 44, 34, 108, 105, 109, 105,
-                116, 34, 58, 48, 125, 44, 34, 112, 114, 101, 105, 109, 97, 103, 101, 115, 34, 58,
-                91, 93, 44, 34, 100, 98, 105, 100, 95, 104, 105, 103, 104, 95, 119, 97, 116, 101,
-                114, 95, 109, 97, 114, 107, 34, 58, 48, 125
-            ])
+            Some(&expected.into_bytes())
         );
     }
 
