@@ -28,5 +28,790 @@
     },
     "edit": "ask",
     "write": "ask"
+  },
+  "policies": [
+    {
+      "action": "tool.use",
+      "resource": "shell:sudo *",
+      "effect": "deny"
+    }
+  ],
+  "agents": {
+    "qualification": {
+      "description": "An unattended qualification session, started on purpose with --agent qualification and never the default. A reviewed allow-list: what is listed runs, everything else asks. sudo is denied by policy; plain force pushes, pushes to the upstream remote or to this fork's default branch, git clean, git reset --hard, deleting a remote branch and gh pr merge are denied. Edits inside /storage/src and /tmp.",
+      "mode": "primary",
+      "permissions": [
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "shell",
+          "resource": "cat *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "echo *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "printf *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "ls *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "head *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "tail *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "wc *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "grep *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "egrep *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "fgrep *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "rg *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "find *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "fd *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "jq *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "sort *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "uniq *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "cut *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "tr *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "awk *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "sed *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "diff *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "cmp *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "stat *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "file *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "du *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "df *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "sha256sum *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "shasum *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "basename *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "dirname *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "realpath *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "readlink *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "date *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "uname *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "nproc *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "uptime *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "free *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "sleep *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "test *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "true *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "false *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "command *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "which *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "type *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "seq *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "fold *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "xargs *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "env *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "printenv *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "id *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "whoami *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "hostname *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "xxd *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "od *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "column *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "cd *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "pwd *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "pushd *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "popd *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "export *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "unset *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "set *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "source *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "exit *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "return *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "shift *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "local *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "readonly *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "declare *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "read *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "umask *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "ps *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "pgrep *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "fuser *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "lsof *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "ss *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "flock *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "kill *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "nice *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "nohup *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "timeout *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "mkdir *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "cp *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "mv *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "ln *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "touch *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "chmod *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "rm *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "install *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "mktemp *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "tee *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "gzip *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "gunzip *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "zcat *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "xz *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "tar *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "unzip *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "strings *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "readelf *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "objdump *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "nm *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "cargo *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "rustc *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "rustup *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "make *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "cmake *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "ninja *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "cc *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "gcc *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "clang *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "pkg-config *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "python* *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "pytest *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "gdb *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "bash *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "sh *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "ops-checkin *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "gh *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "node *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "lightning-cli *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "bitcoin-cli *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "lightningd *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "bitcoind *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "git *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "/home/ubuntu/.local/bin/ops-checkin *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": ".venv/bin/python *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "git push --force",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push --force *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * --force",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * --force *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push -f",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push -f* *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * -f",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * -f* *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push upstream",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push upstream *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * upstream *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * upstream",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * origin *inr2-splice-dev*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push origin *inr2-splice-dev*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git clean *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git reset --hard *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * --delete *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * --delete",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * -d *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * -d",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "git push * :*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "gh pr merge *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "sudo *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "su *",
+          "effect": "deny"
+        },
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "edit",
+          "resource": "/storage/src/*",
+          "effect": "allow"
+        },
+        {
+          "action": "edit",
+          "resource": "/tmp/*",
+          "effect": "allow"
+        }
+      ]
+    }
   }
 }

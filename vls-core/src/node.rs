@@ -280,26 +280,55 @@ impl RoutedPayment {
         self.incoming.insert(channel_id.clone(), incoming_amount_sat);
         self.outgoing.insert(channel_id.clone(), outgoing_amount_sat);
 
-        if let Some(inc_cltv) = incoming_cltv {
-            self.incoming_cltv_min =
-                Some(self.incoming_cltv_min.map_or(inc_cltv, |existing| existing.min(inc_cltv)));
-        }
-
-        if let Some(out_cltv) = outgoing_cltv {
-            self.outgoing_cltv_max =
-                Some(self.outgoing_cltv_max.map_or(out_cltv, |existing| existing.max(out_cltv)));
-        }
+        self.incoming_cltv_min = merge_cltv(self.incoming_cltv_min, incoming_cltv, u32::min);
+        self.outgoing_cltv_max = merge_cltv(self.outgoing_cltv_max, outgoing_cltv, u32::max);
     }
 
     /// Get CLTV bounds for validation
     /// Returns Some((incoming_min, outgoing_max)) if both bounds exist (routed payment)
     /// Returns None if either bound is missing (terminal or originating payment)
     pub fn get_cltv_bounds(&self) -> Option<(u32, u32)> {
-        match (self.incoming_cltv_min, self.outgoing_cltv_max) {
-            (Some(inc), Some(out)) => Some((inc, out)),
-            _ => None,
-        }
+        self.updated_cltv_bounds(None, None)
     }
+
+    /// The CLTV bounds if HTLCs with these CLTVs were also applied,
+    /// see [RoutedPayment::get_cltv_bounds]
+    pub fn updated_cltv_bounds(
+        &self,
+        incoming_cltv: Option<u32>,
+        outgoing_cltv: Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let incoming_min = merge_cltv(self.incoming_cltv_min, incoming_cltv, u32::min);
+        let outgoing_max = merge_cltv(self.outgoing_cltv_max, outgoing_cltv, u32::max);
+        incoming_min.zip(outgoing_max)
+    }
+}
+
+/// Merge a recorded CLTV bound with a new one, keeping the one `pick` chooses when both exist
+fn merge_cltv(recorded: Option<u32>, new: Option<u32>, pick: fn(u32, u32) -> u32) -> Option<u32> {
+    match (recorded, new) {
+        (Some(a), Some(b)) => Some(pick(a, b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The lowest incoming and highest outgoing CLTV expiry of the HTLCs for a payment hash in a
+/// commitment
+fn htlc_cltvs_for_hash(info: &CommitmentInfo2, hash: &PaymentHash) -> (Option<u32>, Option<u32>) {
+    // For counterparty commitment: offered=incoming (counterparty offers to us),
+    //                              received=outgoing (counterparty receives from us)
+    // For holder commitment: offered=outgoing (we offer to counterparty),
+    //                        received=incoming (we receive from counterparty)
+    let (incoming_htlcs, outgoing_htlcs) = if info.is_counterparty_broadcaster {
+        (&info.offered_htlcs, &info.received_htlcs)
+    } else {
+        (&info.received_htlcs, &info.offered_htlcs)
+    };
+    let incoming_cltv =
+        incoming_htlcs.iter().filter(|h| h.payment_hash == *hash).map(|h| h.cltv_expiry).min();
+    let outgoing_cltv =
+        outgoing_htlcs.iter().filter(|h| h.payment_hash == *hash).map(|h| h.cltv_expiry).max();
+    (incoming_cltv, outgoing_cltv)
 }
 
 /// Enforcement state for a node
@@ -375,50 +404,54 @@ impl NodeState {
         }
     }
 
-    /// Restore a state from persistence
+    /// Restore a state from persistence.
+    ///
+    /// Corrupted entries (keys of the wrong length) are REFUSED with an
+    /// error, never a panic and never a silent fallback to an empty state
+    /// (Q4, Ops #183).
     pub fn restore(
         invoices_v: Vec<(Vec<u8>, PaymentState)>,
         issued_invoices_v: Vec<(Vec<u8>, PaymentState)>,
+        payments_v: Vec<(Vec<u8>, RoutedPayment)>,
         preimages: Vec<[u8; 32]>,
         excess_amount: u64,
         velocity_control: VelocityControl,
         fee_velocity_control: VelocityControl,
         dbid_high_water_mark: u64,
         allowlist: Vec<Allowable>,
-    ) -> Self {
-        // the try_into must succeed, because we persisted hashes of the right length
+    ) -> Result<Self, Status> {
+        let to_hash32 = |k: Vec<u8>, what: &str| -> Result<PaymentHash, Status> {
+            let bytes: [u8; 32] = k
+                .try_into()
+                .map_err(|_| {
+                    invalid_argument(format!(
+                        "{what} should have been persisted from 32 byte PaymentHash"
+                    ))
+                })?;
+            Ok(PaymentHash(bytes))
+        };
         let invoices = invoices_v
             .into_iter()
-            .map(|(k, v)| {
-                (
-                    PaymentHash(k.try_into().expect(
-                        "invoice keys should have been persisted from 32 byte PaymentHash",
-                    )),
-                    v.into(),
-                )
-            })
-            .collect();
+            .map(|(k, v)| Ok((to_hash32(k, "invoice keys")?, v.into())))
+            .collect::<Result<Map<PaymentHash, PaymentState>, Status>>()?;
         let issued_invoices = issued_invoices_v
             .into_iter()
-            .map(|(k, v)| {
-                (
-                    PaymentHash(k.try_into().expect(
-                        "issued_invoices keys should have been persisted from 32 byte PaymentHash",
-                    )),
-                    v.into(),
-                )
-            })
-            .collect();
-        let payments = preimages
+            .map(|(k, v)| Ok((to_hash32(k, "issued_invoices keys")?, v.into())))
+            .collect::<Result<Map<PaymentHash, PaymentState>, Status>>()?;
+        // The routed-payment ledger as persisted (Q4, Ops #183). Entries
+        // written before the ledger was persisted carry no payments here;
+        // their per-hash records are rebuilt from the channel state by
+        // `Channel::restore_payments` after the node is constructed.
+        let mut payments: Map<PaymentHash, RoutedPayment> = payments_v
             .into_iter()
-            .map(|preimage| {
-                let hash = PaymentHash(Sha256Hash::hash(&preimage).to_byte_array());
-                let mut payment = RoutedPayment::new();
-                payment.preimage = Some(PaymentPreimage(preimage));
-                (hash, payment)
-            })
-            .collect();
-        NodeState {
+            .map(|(k, v)| Ok((to_hash32(k, "payments keys")?, v)))
+            .collect::<Result<Map<PaymentHash, RoutedPayment>, Status>>()?;
+        for preimage in preimages {
+            let hash = PaymentHash(Sha256Hash::hash(&preimage).to_byte_array());
+            let entry = payments.entry(hash).or_insert_with(|| RoutedPayment::new());
+            entry.preimage = Some(PaymentPreimage(preimage));
+        }
+        Ok(NodeState {
             invoices,
             issued_invoices,
             payments,
@@ -429,7 +462,7 @@ impl NodeState {
             last_summary: String::new(),
             dbid_high_water_mark,
             allowlist: allowlist.into_iter().collect(),
-        }
+        })
     }
 
     fn with_log_prefix(
@@ -486,6 +519,7 @@ impl NodeState {
             outgoing_payment_summary,
             balance_delta,
             validator.clone(),
+            None,
         )?;
         self.apply_payments(
             channel_id,
@@ -505,6 +539,9 @@ impl NodeState {
     /// `policy.require_invoices` is false.
     ///
     /// The amounts are in satoshi.
+    ///
+    /// `commit_info` is the commitment being validated.  Its HTLCs are included in the CLTV
+    /// delta check, so the commitment that introduces a bad delta is the one rejected.
     pub fn validate_payments(
         &self,
         channel_id: &ChannelId,
@@ -512,6 +549,7 @@ impl NodeState {
         outgoing_payment_summary: &Map<PaymentHash, u64>,
         balance_delta: &BalanceDelta,
         validator: Arc<dyn Validator>,
+        commit_info: Option<&CommitmentInfo2>,
     ) -> Result<(), ValidationError> {
         let mut debug_on_return = scoped_debug_return!(self);
         debug!(
@@ -536,11 +574,16 @@ impl NodeState {
             let outgoing_for_chan_sat =
                 outgoing_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
             let payment = self.payments.get(&hash);
+            let (incoming_cltv, outgoing_cltv) =
+                commit_info.map_or((None, None), |info| htlc_cltvs_for_hash(info, &hash));
+            let cltv_bounds = match payment {
+                Some(p) => p.updated_cltv_bounds(incoming_cltv, outgoing_cltv),
+                None => incoming_cltv.zip(outgoing_cltv),
+            };
+            if let Some((incoming_cltv, outgoing_cltv)) = cltv_bounds {
+                validator.validate_payment_cltv(incoming_cltv, outgoing_cltv)?;
+            }
             let (incoming_sat, outgoing_sat) = if let Some(p) = payment {
-                if let Some((incoming_cltv, outgoing_cltv)) = p.get_cltv_bounds() {
-                    validator.validate_payment_cltv(incoming_cltv, outgoing_cltv)?;
-                }
-
                 p.updated_incoming_outgoing(
                     channel_id,
                     incoming_for_chan_sat,
@@ -720,30 +763,8 @@ impl NodeState {
             let outgoing_sat = outgoing_payment_summary.get(&hash).map(|a| *a).unwrap_or(0);
             let payment = self.payments.get_mut(&hash).expect("apply_payments preflight should have inserted every PaymentHash from incoming_payment_summary/outgoing_payment_summary in NodeState.payments");
 
-            let (incoming_cltv, outgoing_cltv) = if let Some(info) = commit_info {
-                // For counterparty commitment: offered=incoming (counterparty offers to us),
-                //                              received=outgoing (counterparty receives from us)
-                // For holder commitment: offered=outgoing (we offer to counterparty),
-                //                        received=incoming (we receive from counterparty)
-                let (incoming_htlcs, outgoing_htlcs) = if info.is_counterparty_broadcaster {
-                    (&info.offered_htlcs, &info.received_htlcs)
-                } else {
-                    (&info.received_htlcs, &info.offered_htlcs)
-                };
-                let inc_cltv = incoming_htlcs
-                    .iter()
-                    .filter(|h| h.payment_hash == hash)
-                    .map(|h| h.cltv_expiry)
-                    .min();
-                let out_cltv = outgoing_htlcs
-                    .iter()
-                    .filter(|h| h.payment_hash == hash)
-                    .map(|h| h.cltv_expiry)
-                    .max();
-                (inc_cltv, out_cltv)
-            } else {
-                (None, None)
-            };
+            let (incoming_cltv, outgoing_cltv) =
+                commit_info.map_or((None, None), |info| htlc_cltvs_for_hash(info, &hash));
 
             payment.apply(channel_id, incoming_sat, outgoing_sat, incoming_cltv, outgoing_cltv);
         }
@@ -1404,15 +1425,24 @@ impl Node {
         seed: &[u8],
         services: NodeServices,
         state: NodeState,
-    ) -> Arc<Node> {
+    ) -> Result<Arc<Node>, Status> {
         let (keys_manager, node_id) = Self::make_keys_manager(&node_config, seed, &services);
         if node_id != *expected_node_id {
-            panic!("persisted node_id mismatch: expected {} got {}", expected_node_id, node_id);
+            return Err(invalid_argument(format!(
+                "persisted node_id mismatch: expected {} got {}",
+                expected_node_id, node_id
+            )));
         }
         let (mut tracker, listener_entries) = services
             .persister
             .get_tracker(node_id.clone(), services.validator_factory.clone())
-            .expect("Persist::new_tracker/update_tracker should have stored a ChainTracker retrievable by Persist::get_tracker for every NodeId returned by Persist::get_nodes");
+            .map_err(|e| {
+                internal_error(format!(
+                    "Persist::new_tracker/update_tracker should have stored a ChainTracker \
+                     retrievable by Persist::get_tracker for every NodeId returned by \
+                     Persist::get_nodes: {e}"
+                ))
+            })?;
         tracker.trusted_oracle_pubkeys = services.trusted_oracle_pubkeys.clone();
 
         tracker.set_allow_deep_reorgs(node_config.allow_deep_reorgs);
@@ -1427,7 +1457,12 @@ impl Node {
 
         for (channel_id0, channel_entry) in persister
             .get_node_channels(&node_id)
-            .expect("Persist::new_channel/update_channel should have stored ChannelEntry values retrievable by Persist::get_node_channels")
+            .map_err(|e| {
+                internal_error(format!(
+                    "Persist::new_channel/update_channel should have stored ChannelEntry values \
+                     retrievable by Persist::get_node_channels: {e}"
+                ))
+            })?
         {
             let mut channels = node.channels.lock().unwrap();
             let channel_id = channel_entry.id;
@@ -1461,10 +1496,14 @@ impl Node {
                     let funding_outpoint = setup.funding_outpoint;
                     // Clone the matching monitor from the chaintracker's listeners.
                     // Tracker is persisted with node, so this should not fail.
-                    let (tracker_state, tracker_slot) =
-                        listeners.remove(&funding_outpoint).unwrap_or_else(|| {
-                            panic!("tracker not found for point {}", setup.funding_outpoint)
-                        });
+                    let (tracker_state, tracker_slot) = listeners
+                        .remove(&funding_outpoint)
+                        .ok_or_else(|| {
+                            internal_error(format!(
+                                "tracker not found for point {}",
+                                setup.funding_outpoint
+                            ))
+                        })?;
                     let monitor_base = ChainMonitorBase::new_from_persistence(
                         funding_outpoint.clone(),
                         tracker_state,
@@ -1517,9 +1556,12 @@ impl Node {
             node.keys_manager.increment_channel_id_child_index();
         }
         if !listeners.is_empty() {
-            panic!("some chain tracker listeners were not restored: {:?}", listeners);
+            return Err(internal_error(format!(
+                "some chain tracker listeners were not restored: {:?}",
+                listeners
+            )));
         }
-        node
+        Ok(node)
     }
 
     fn new_full(
@@ -1690,6 +1732,20 @@ impl Node {
         self.node_id
     }
 
+    /// Persist the node state durably (Q4, Ops #183).
+    ///
+    /// The signing paths mutate `NodeState` (`apply_payments`, issued
+    /// invoices) and must record it before the reply leaves — a signature
+    /// must not leave for state the signer has not durably recorded. The
+    /// write lands in the request's persister transaction and is flushed to
+    /// the store before the reply is built (see the persistence inventory,
+    /// test-artifacts/vls-qualification-20261226-q4).
+    pub(crate) fn persist_state(&self, state: &NodeState) -> Result<(), Status> {
+        self.persister
+            .update_node(&self.get_id(), state)
+            .map_err(|_| Status::internal("persist node state failed"))
+    }
+
     /// Get suitable node identity string for logging
     pub fn log_prefix(&self) -> String {
         self.get_id().to_string()[0..4].to_string()
@@ -1855,6 +1911,15 @@ impl Node {
         // Lock order: tracker -> channels (see LOCK ORDERING)
         let blockheight = arc_self.get_tracker().height();
         let mut channels = self.get_channels();
+
+        // Is there an existing channel slot? This comes before the limit
+        // check, because returning an existing slot does not add a channel.
+        let maybe_slot = channels.get(&channel_id);
+        if let Some(slot) = maybe_slot {
+            let slot = slot.lock().unwrap().clone();
+            return Ok((channel_id, Some(slot)));
+        }
+
         let policy = self.policy();
         if channels.len() >= policy.max_channels() {
             // FIXME(3) we don't garbage collect channels
@@ -1863,13 +1928,6 @@ impl Node {
                 channels.len(),
                 policy.max_channels()
             )));
-        }
-
-        // Is there an existing channel slot?
-        let maybe_slot = channels.get(&channel_id);
-        if let Some(slot) = maybe_slot {
-            let slot = slot.lock().unwrap().clone();
-            return Ok((channel_id, Some(slot)));
         }
 
         let channel_value_sat = 0; // Placeholder value, not known yet.
@@ -1906,24 +1964,43 @@ impl Node {
         seed: &[u8],
         services: NodeServices,
     ) -> Result<Arc<Node>, Status> {
-        let network = Network::from_str(node_entry.network.as_str())
-            .expect("NodeEntry.network should have been persisted from a valid Network");
+        let network = Network::from_str(node_entry.network.as_str()).map_err(|_| {
+            invalid_argument(format!(
+                "NodeEntry.network should have been persisted from a valid Network: {}",
+                node_entry.network
+            ))
+        })?;
         let allow_deep_reorgs = if network == Network::Testnet { true } else { false };
         let key_derivation_style = KeyDerivationStyle::try_from(node_entry.key_derivation_style)
-            .expect(
-            "NodeEntry.key_derivation_style should have been persisted from valid KeyDerivationStyle",
-        );
+            .map_err(|_| {
+                invalid_argument(format!(
+                    "NodeEntry.key_derivation_style should have been persisted from valid \
+                     KeyDerivationStyle: {}",
+                    node_entry.key_derivation_style
+                ))
+            })?;
         let config =
             NodeConfig { network, key_derivation_style, use_checkpoints: true, allow_deep_reorgs };
 
         let persister = services.persister.clone();
         let allowlist: Vec<Allowable> = persister
             .get_node_allowlist(node_id)
-            .expect("Persist::update_node_allowlist should have stored an allowlist retrievable by Persist::get_node_allowlist for every NodeId returned by Persist::get_nodes")
+            .map_err(|e| {
+                internal_error(format!(
+                    "Persist::update_node_allowlist should have stored an allowlist retrievable by \
+                     Persist::get_node_allowlist for every NodeId returned by Persist::get_nodes: \
+                     {e}"
+                ))
+            })?
             .iter()
             .map(|e| Allowable::from_str(e, network))
             .collect::<Result<_, _>>()
-            .expect("Node::update_allowlist should have persisted each Allowable for NodeEntry.network");
+            .map_err(|_| {
+                invalid_argument(
+                    "Node::update_allowlist should have persisted each Allowable for \
+                     NodeEntry.network",
+                )
+            })?;
 
         let mut state = node_entry.state;
 
@@ -1934,8 +2011,7 @@ impl Node {
             state.payments.insert(*h, RoutedPayment::new());
         }
 
-        let node = Node::new_from_persistence(config, node_id, seed, services, state);
-        assert_eq!(&node.get_id(), node_id);
+        let node = Node::new_from_persistence(config, node_id, seed, services, state)?;
         info!("Restore node {} on {}", node_id, config.network);
         if let Some((height, _hash, filter_header, header)) = get_latest_checkpoint(network) {
             let mut tracker = node.get_tracker();
@@ -2847,6 +2923,11 @@ impl Node {
         // a keysend.
         if payment_state.amount_msat > 0 {
             state.issued_invoices.insert(hash, payment_state);
+            // The signature for the invoice is about to leave: record the
+            // issued-invoice state before the reply leaves (Q4, Ops #183 —
+            // F-Q4-2; mirrors add_invoice's persist-before-return
+            // convention).
+            self.persist_state(&state)?;
         }
 
         Ok(sig)
@@ -2902,6 +2983,9 @@ impl Node {
 
         if payment_state.amount_msat > 0 {
             state.issued_invoices.insert(payment_hash, payment_state);
+            // Mirror BOLT-11 (Q4, Ops #183 — F-Q4-2): record the issued
+            // invoice before the signature reply leaves.
+            self.persist_state(&state)?;
         }
         Ok(sig)
     }
@@ -4149,6 +4233,20 @@ mod tests {
             node.new_channel_with_random_id(&node).expect("new_channel");
         }
         assert!(node.new_channel_with_random_id(&node).is_err());
+    }
+
+    #[test]
+    fn existing_channel_at_max_channels_test() {
+        let node = init_node(TEST_NODE_CONFIG, TEST_SEED[0]);
+        let peer_id = [2u8; 33];
+        let cap = node.policy().max_channels() as u64;
+        for dbid in 1..=cap {
+            node.new_channel(dbid, &peer_id, &node).expect("new_channel");
+        }
+        // a new channel is correctly refused
+        assert!(node.new_channel(cap + 1, &peer_id, &node).is_err());
+        // but asking again for one we already hold must succeed
+        node.new_channel(1, &peer_id, &node).expect("existing channel");
     }
 
     #[test]
@@ -5677,6 +5775,7 @@ mod tests {
             &vec![(hash1, 0), (hash2, 0), (hash3, 55)].into_iter().collect(),
             &Default::default(),
             validator,
+            None,
         );
 
         assert!(result.is_ok());
@@ -5727,6 +5826,7 @@ mod tests {
             &vec![(hash1, 0), (hash2, 80), (hash3, 55)].into_iter().collect(),
             &Default::default(),
             validator.clone(),
+            None,
         );
 
         assert!(result.is_err());
@@ -5736,6 +5836,94 @@ mod tests {
             err.to_string().contains("CLTV delta 20 is less than minimum 40"),
             "Error should mention delta=20 < minimum=40"
         );
+    }
+
+    #[test]
+    fn test_routed_payment_updated_cltv_bounds() {
+        let channel_id = ChannelId::new(&[1; 32]);
+
+        // no bounds until both an incoming and an outgoing CLTV are known
+        let empty = RoutedPayment::new();
+        assert_eq!(empty.get_cltv_bounds(), None);
+        assert_eq!(empty.updated_cltv_bounds(Some(100), None), None);
+        assert_eq!(empty.updated_cltv_bounds(None, Some(80)), None);
+        assert_eq!(empty.updated_cltv_bounds(Some(100), Some(80)), Some((100, 80)));
+
+        let mut payment = RoutedPayment::new();
+        payment.apply(&channel_id, 50, 40, Some(100), Some(80));
+        assert_eq!(payment.get_cltv_bounds(), Some((100, 80)));
+
+        // the lowest incoming and the highest outgoing win
+        assert_eq!(payment.updated_cltv_bounds(Some(90), Some(85)), Some((90, 85)));
+        assert_eq!(payment.updated_cltv_bounds(Some(120), Some(70)), Some((100, 80)));
+        assert_eq!(payment.updated_cltv_bounds(None, Some(95)), Some((100, 95)));
+        assert_eq!(payment.updated_cltv_bounds(Some(95), None), Some((95, 80)));
+
+        // the candidate is not stored
+        assert_eq!(payment.get_cltv_bounds(), Some((100, 80)));
+    }
+
+    // The commitment that introduces a bad CLTV delta must be the one rejected (#590)
+    #[test]
+    fn test_validate_payments_checks_candidate_commitment_cltv() {
+        let (node, _channel_id) =
+            init_node_and_channel(TEST_NODE_CONFIG, TEST_SEED[1], make_test_channel_setup());
+        let validator = Arc::new(
+            TestSimpleValidatorBuilder::new().cltv_delta(6).node_id(make_test_pubkey(0x42)).build(),
+        );
+        let channel_a = ChannelId::new(&[1; 32]);
+        let channel_b = ChannelId::new(&[2; 32]);
+        let hash = PaymentHash(Sha256Hash::hash(&[1u8; 32]).to_byte_array());
+
+        let mut state = node.get_state();
+        // incoming HTLC on channel A, already applied
+        let mut payment = RoutedPayment::new();
+        payment.apply(&channel_a, 50, 0, Some(100), None);
+        state.payments.insert(hash, payment);
+
+        let incoming = Map::new();
+        let outgoing: Map<PaymentHash, u64> = vec![(hash, 40)].into_iter().collect();
+
+        // counterparty commitment on channel B adds an outgoing HTLC with delta 0
+        let bad = make_counterparty_commit_info_with_htlcs(vec![], vec![make_htlc(hash, 40, 100)]);
+        let result = state.validate_payments(
+            &channel_b,
+            &incoming,
+            &outgoing,
+            &Default::default(),
+            validator.clone(),
+            Some(&bad),
+        );
+        assert_eq!(result.unwrap_err().tag, "policy-routing-cltv-delta");
+
+        // the same HTLC with a sufficient delta passes
+        let good = make_counterparty_commit_info_with_htlcs(vec![], vec![make_htlc(hash, 40, 90)]);
+        assert!(state
+            .validate_payments(
+                &channel_b,
+                &incoming,
+                &outgoing,
+                &Default::default(),
+                validator.clone(),
+                Some(&good),
+            )
+            .is_ok());
+
+        // a payment with no entry yet, whose incoming and outgoing HTLCs arrive in one commitment
+        let new_hash = PaymentHash(Sha256Hash::hash(&[2u8; 32]).to_byte_array());
+        let both = make_commit_info_with_htlcs(
+            vec![make_htlc(new_hash, 40, 98)],
+            vec![make_htlc(new_hash, 50, 100)],
+        );
+        let result = state.validate_payments(
+            &channel_b,
+            &vec![(new_hash, 50)].into_iter().collect(),
+            &vec![(new_hash, 40)].into_iter().collect(),
+            &Default::default(),
+            validator,
+            Some(&both),
+        );
+        assert_eq!(result.unwrap_err().tag, "policy-routing-cltv-delta");
     }
 
     #[test]
@@ -5785,6 +5973,7 @@ mod tests {
             &vec![(orig_hash1, 50)].into_iter().collect(),
             &Default::default(),
             validator.clone(),
+            None,
         );
 
         assert!(result.is_ok());

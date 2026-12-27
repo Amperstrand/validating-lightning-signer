@@ -308,16 +308,23 @@ impl<S: KVVStore, F: ValueFormat> Persist for KVVPersister<S, F> {
                     .unwrap_or(Ok(Vec::new()))
                     .map_err(|e| Error::SerdeError(format!("Invalid allowlist entry: {}", e)))?;
 
+            let payments = state_entry
+                .payments
+                .iter()
+                .map(|(k, v)| (k.clone(), v.into()))
+                .collect();
             let state = NodeState::restore(
                 state_entry.invoices,
                 state_entry.issued_invoices,
+                payments,
                 state_entry.preimages,
-                0,
+                state_entry.excess_amount,
                 state_entry.velocity_control.into(),
                 state_entry.fee_velocity_control.into(),
                 state_entry.dbid_high_water_mark.into(),
                 allowlist,
-            );
+            )
+            .map_err(|e| Error::SerdeError(format!("corrupted node state entry: {e}")))?;
             let node_entry = CoreNodeEntry {
                 key_derivation_style: entry.key_derivation_style as u8,
                 network: entry.network,
@@ -331,6 +338,18 @@ impl<S: KVVStore, F: ValueFormat> Persist for KVVPersister<S, F> {
     fn clear_database(&self) -> Result<(), Error> {
         // delegate to the underlying store
         self.0.clear_database()
+    }
+
+    /// F-Q4-6 (Q4, Ops #183): an empty store has nothing to serve, so a
+    /// composite (`BackupPersister`) must recover it from its backup — the
+    /// trait's documented intent. Without this override the trait default
+    /// (`false`) made the recovery branch unreachable with the live datadir
+    /// shape (the module's own unit tests pass only because their
+    /// `TestPersister` overrides it). A read error is NOT reported as
+    /// recovery: this store's reads then fail explicitly (fail closed,
+    /// never silently substituted from the backup).
+    fn recovery_required(&self) -> bool {
+        self.get_prefix("").map(|mut it| it.next().is_none()).unwrap_or(false)
     }
 
     fn enter(&self) -> Result<(), Error> {

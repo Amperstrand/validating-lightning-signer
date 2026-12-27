@@ -108,3 +108,34 @@ fuzz-harness rework, deps refresh.
   (3d3bf87b3, 2023): developer mode is the runtime `--developer`
   option, passed by pyln-testing automatically for `cln_version >=
   v23.11`; `hsmd_dev_preinit` (type 99) still flows to hsmd.
+
+## 2026-12-25 — `vlsq8/compat-fallthrough`, on top of `5063a841`
+
+Upstream `main` is still `33dfdbbd` (nothing merged since the sync), so
+nothing was merged or rebased. Open upstream MRs were adopted by
+cherry-pick (`-x`), each with its tests, and the fork delta shrank:
+
+| upstream | commits here | note |
+|---|---|---|
+| !944 handler panics → `InvalidArgument` | `e4b51c03`, `ca088e28` | our equivalent ECDH refusal (group C) replaced by upstream's form |
+| !946 `OnchainValidator` forwards defaulted methods | `7b1566cd` | one forward adapted to our 6-argument `set_next_counterparty_commit_num` |
+| !948 #590 CLTV delta of the commitment being signed | `69f63a38`, `ad6977d7`, `6f5f2e81`, `d3ea16ed` | the MR predates `66d5c56f`; the revoke-time call site and the era-aware phase-2 signatures are the adaptation the MR itself needs on rebase |
+| !933 shutdown wallet index | `2fd064de` | about the upfront shutdown script at setup - not mutual-close hints |
+| !953 !954 !952 | `64f9c26f`, `3c0b7eb8`, `33272f6d` | wire hardening, channel cap |
+
+Not adopted: !907 / !922 / !876 (a competing splice state model - re-`SetupChannel`
+as the splice signal; do not merge), !945 (conflicts with our `vlsd` loop; its
+num-0 guard is already covered).
+
+Fixes forward, each with RED→GREEN rails: `50fa764d` (a demoted `policy_err!`
+must not fall through - the live `validate_payment_cltv` underflow, an
+unwrap-on-None on the splice-era close path, two host-triggerable panics in the
+mutual-close decoder), `db3f354a` (upstream #600: reorg replay order and HTLC
+watch-set inversion in `monitor.rs`), `67a8b726` (the counterparty commitment
+we sign on a new funding is recorded at sign time; the lock-time baseline fills
+only an empty slot).
+
+The F-5 checked close (`78ec7007`, `10412ae2`) was re-verified independently:
+not a weakening - every signature is over the signer's own validated
+commitment; the residual path is pre-F-5 behaviour plus a typed warning, and a
+refusal is node-fatal in CLN (`lightningd/peer_control.c`, `sign_last_tx`).

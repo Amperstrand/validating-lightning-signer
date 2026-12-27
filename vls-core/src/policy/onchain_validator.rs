@@ -1,16 +1,22 @@
 use crate::signer::vls_channel_signer::VlsChannelSigner;
 use bitcoin::bip32::DerivationPath;
+use bitcoin::blockdata::block::Header as BlockHeader;
+use bitcoin::hash_types::FilterHeader;
 use bitcoin::secp256k1::{PublicKey, SecretKey};
 use bitcoin::sighash::{EcdsaSighashType, SegwitV0Sighash};
-use bitcoin::{Network, ScriptBuf, Transaction};
+use bitcoin::{BlockHash, Network, OutPoint, ScriptBuf, Transaction};
+use core::time::Duration;
 use lightning::ln::chan_utils::{ClosingTransaction, HTLCOutputInCommitment, TxCreationKeys};
+use lightning::offers::invoice::UnsignedBolt12Invoice;
+use txoo::proof::TxoProof;
 
 use super::filter::PolicyFilter;
 use super::simple_validator::SimpleValidatorFactory;
-use super::validator::EnforcementState;
 use super::validator::{ChainState, Validator, ValidatorFactory};
+use super::validator::{CommitmentSignatures, EnforcementState};
 use super::{policy_error_with_filter, Policy, DEFAULT_FEE_VELOCITY_CONTROL};
 use crate::channel::{ChannelId, ChannelSetup, ChannelSlot};
+use crate::invoice::Invoice;
 use crate::prelude::*;
 use crate::tx::tx::{CommitmentInfo, CommitmentInfo2};
 use crate::util::velocity::VelocityControlSpec;
@@ -343,6 +349,95 @@ impl Validator for OnchainValidator {
         self.inner.minimum_initial_balance(holder_value_msat)
     }
 
+    // The methods below have default implementations in the trait, so they must be forwarded
+    // explicitly, or the inner validator's overrides would be silently skipped.
+
+    fn enforce_balance(&self) -> bool {
+        self.inner.enforce_balance()
+    }
+
+    fn set_next_holder_commit_num(
+        &self,
+        estate: &mut EnforcementState,
+        num: u64,
+        current_commitment_info: CommitmentInfo2,
+        counterparty_signatures: CommitmentSignatures,
+    ) -> Result<(), ValidationError> {
+        self.inner.set_next_holder_commit_num(
+            estate,
+            num,
+            current_commitment_info,
+            counterparty_signatures,
+        )
+    }
+
+    fn get_current_holder_commitment_info(
+        &self,
+        estate: &mut EnforcementState,
+        commitment_number: u64,
+    ) -> Result<CommitmentInfo2, ValidationError> {
+        self.inner.get_current_holder_commitment_info(estate, commitment_number)
+    }
+
+    fn set_next_counterparty_commit_num(
+        &self,
+        estate: &mut EnforcementState,
+        num: u64,
+        current_point: PublicKey,
+        current_commitment_info: CommitmentInfo2,
+        funding_changed: bool,
+    ) -> Result<(), ValidationError> {
+        self.inner.set_next_counterparty_commit_num(
+            estate,
+            num,
+            current_point,
+            current_commitment_info,
+            funding_changed,
+        )
+    }
+
+    fn set_next_counterparty_revoke_num(
+        &self,
+        estate: &mut EnforcementState,
+        num: u64,
+    ) -> Result<(), ValidationError> {
+        self.inner.set_next_counterparty_revoke_num(estate, num)
+    }
+
+    fn validate_block(
+        &self,
+        proof: &TxoProof,
+        height: u32,
+        header: &BlockHeader,
+        external_block_hash: Option<&BlockHash>,
+        prev_filter_header: &FilterHeader,
+        outpoint_watches: &[OutPoint],
+        trusted_oracle_pubkeys: &Vec<PublicKey>,
+    ) -> Result<(), ValidationError> {
+        self.inner.validate_block(
+            proof,
+            height,
+            header,
+            external_block_hash,
+            prev_filter_header,
+            outpoint_watches,
+            trusted_oracle_pubkeys,
+        )
+    }
+
+    fn validate_invoice(&self, invoice: &Invoice, now: Duration) -> Result<(), ValidationError> {
+        self.inner.validate_invoice(invoice, now)
+    }
+
+    fn validate_bolt12_invoice_unsigned(
+        &self,
+        invoice: &UnsignedBolt12Invoice,
+        now: Duration,
+        bolt12_pubkey: PublicKey,
+    ) -> Result<(), ValidationError> {
+        self.inner.validate_bolt12_invoice_unsigned(invoice, now, bolt12_pubkey)
+    }
+
     fn is_ready(&self, cstate: &ChainState) -> bool {
         cstate.funding_depth >= self.policy.min_funding_depth as u32 && cstate.closing_depth == 0
     }
@@ -461,5 +556,25 @@ mod burial_rails_tests {
             "commitment #0 is the initial funding — no burial requirement: {:?}",
             res.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::simple_validator::make_default_simple_policy;
+    use crate::util::test_utils::key::make_test_pubkey;
+
+    #[test]
+    fn enforce_balance_is_forwarded_test() {
+        for enforce_balance in [false, true] {
+            let mut policy = make_default_simple_policy(Network::Testnet);
+            policy.enforce_balance = enforce_balance;
+            let factory = OnchainValidatorFactory::new_with_simple_factory(
+                SimpleValidatorFactory::new_with_policy(policy),
+            );
+            let validator = factory.make_validator(Network::Testnet, make_test_pubkey(1), None);
+            assert_eq!(validator.enforce_balance(), enforce_balance);
+        }
     }
 }

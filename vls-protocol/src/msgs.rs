@@ -31,6 +31,9 @@ use txoo::proof::{ProofType, TxoProof};
 use log::error;
 
 const MAX_MESSAGE_SIZE: u32 = 128 * 1024;
+// `read_raw` has a higher limit because it carries signer replies, which can be
+// larger than their requests, e.g. a signed PSBT with many inputs.
+const MAX_RAW_MESSAGE_SIZE: u32 = 1024 * 1024;
 
 // Error codes used to demarcate Message::SignerError instances
 pub const CODE_ORPHAN_BLOCK: u16 = 401;
@@ -1310,7 +1313,7 @@ pub fn read<R: Read>(reader: &mut R) -> Result<Message> {
 /// - data
 pub fn read_message<R: Read, T: DeBolt>(reader: &mut R) -> Result<T> {
     let len = reader.read_u32_be()?;
-    check_message_length(len)?;
+    check_message_length(len, MAX_MESSAGE_SIZE)?;
 
     let mut take = Take::new(Box::new(reader), len as u64);
     let message_type = take.read_u16_be()?;
@@ -1332,6 +1335,7 @@ pub fn read_message<R: Read, T: DeBolt>(reader: &mut R) -> Result<T> {
 /// - data
 pub fn read_raw<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
     let len = reader.read_u32_be()?;
+    check_message_length(len, MAX_RAW_MESSAGE_SIZE)?;
     let mut data = Vec::new();
     data.resize(len as usize, 0);
     reader.read_exact(&mut data)?;
@@ -1361,7 +1365,7 @@ pub fn message_name_from_vec(v: &[u8]) -> String {
 /// - u16 packet type
 /// - data
 pub fn from_reader<R: Read>(reader: &mut R, len: u32) -> Result<Message> {
-    check_message_length(len)?;
+    check_message_length(len, MAX_MESSAGE_SIZE)?;
     let mut take = Take::new(Box::new(reader), len as u64);
 
     let message_type = take.read_u16_be()?;
@@ -1379,11 +1383,11 @@ pub fn from_reader<R: Read>(reader: &mut R, len: u32) -> Result<Message> {
     Ok(message)
 }
 
-fn check_message_length(len: u32) -> Result<()> {
+fn check_message_length(len: u32, max_len: u32) -> Result<()> {
     if len < 2 {
         return Err(Error::ShortRead);
     }
-    if len > MAX_MESSAGE_SIZE {
+    if len > max_len {
         error!("message too large {}", len);
         return Err(Error::MessageTooLarge);
     }
@@ -1692,6 +1696,16 @@ mod tests {
         // Message too large
         let mut cursor = Cursor::new((MAX_MESSAGE_SIZE + 1).to_be_bytes().to_vec());
         assert!(matches!(read(&mut cursor), Err(Error::MessageTooLarge)));
+
+        // read_raw allows replies larger than MAX_MESSAGE_SIZE, up to its own limit
+        let mut buf = Vec::new();
+        write_vec(&mut buf, vec![0; MAX_RAW_MESSAGE_SIZE as usize]).unwrap();
+        let raw = read_raw(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(raw.len(), MAX_RAW_MESSAGE_SIZE as usize);
+        let mut cursor = Cursor::new((MAX_RAW_MESSAGE_SIZE + 1).to_be_bytes().to_vec());
+        assert!(matches!(read_raw(&mut cursor), Err(Error::MessageTooLarge)));
+        let mut cursor = Cursor::new(vec![0x00, 0x00, 0x00, 0x01, 0x00]);
+        assert!(matches!(read_raw(&mut cursor), Err(Error::ShortRead)));
 
         // Trailing bytes
         let msg = SignChannelAnnouncementReply {

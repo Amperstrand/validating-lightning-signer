@@ -1,0 +1,24 @@
+# cargo-nextest configuration (cargo-nextest 0.9.143): a hard per-test timeout.
+#
+# `cargo test` has no per-test timeout: a hung test prints nothing and never
+# fails, and one deadlock cost most of an hour of a session (2026-12-25 — a lock
+# guard kept alive across a second call on the same monitor). nextest runs each
+# test in its own process; this file makes it TERMINATE a test that runs longer
+# than the bound and name it (TIMEOUT in the summary), so a hang is a reported
+# failure. Every `cargo nextest run` in this repository gets it; the pinned
+# suite commands are in docs/testing-notes.md.
+#
+# The bound: period x terminate-after = 60 s x 5 = 5 minutes per test. The
+# slowest test observed across the four pinned suites on 2026-12-26 (813 tests:
+# vls-core lib 727, scenario 12, restore 1, fuzz 73) took 3.5 s
+# (chain::tracker::tests::test_retarget); the next 1.2 s. A legitimate test on a
+# loaded box does not take 85 times longer; a deadlocked one never finishes.
+#
+# A test that legitimately needs longer gets a NAMED override here, with the
+# reason — never a higher default:
+#
+#   [[profile.default.overrides]]
+#   filter = "test(=exact::test::name)"
+#   slow-timeout = { period = "60s", terminate-after = 30 }
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }

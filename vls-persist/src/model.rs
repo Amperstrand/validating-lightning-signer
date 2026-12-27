@@ -19,7 +19,8 @@ use lightning_signer::bitcoin::hashes::Hash;
 use lightning_signer::channel::ChannelId;
 use lightning_signer::monitor::ChainMonitor;
 use lightning_signer::monitor::State as ChainMonitorState;
-use lightning_signer::node::{NodeState, PaymentState};
+use lightning_signer::node::{NodeState, PaymentState, RoutedPayment as CoreRoutedPayment};
+use lightning_signer::lightning::types::payment::PaymentPreimage;
 use lightning_signer::persist::ChainTrackerListenerEntry;
 use lightning_signer::policy::validator::ValidatorFactory;
 use lightning_signer::policy::DEFAULT_FEE_VELOCITY_CONTROL;
@@ -63,6 +64,16 @@ pub struct NodeStateEntry {
     pub invoices: Vec<(Vec<u8>, PaymentState)>,
     #[serde_as(as = "IfIsHumanReadable<Vec<(Hex, _)>, Vec<(Bytes, _)>>")]
     pub issued_invoices: Vec<(Vec<u8>, PaymentState)>,
+    /// The routed-payment ledger (Q4, Ops #183): entries applied by the
+    /// signing paths. Serde-defaulted so entries written before this field
+    /// existed still load (their ledger is rebuilt by the restore path's
+    /// `Channel::restore_payments`, as before).
+    #[serde(default)]
+    #[serde_as(as = "IfIsHumanReadable<Vec<(Hex, _)>, Vec<(Bytes, _)>>")]
+    pub payments: Vec<(Vec<u8>, RoutedPaymentEntry)>,
+    /// The excess register (Q4, Ops #183). Was hardcoded to 0 on restore.
+    #[serde(default)]
+    pub excess_amount: u64,
     pub velocity_control: VelocityControl,
     #[serde(default = "default_fee_velocity_control")]
     pub fee_velocity_control: VelocityControl,
@@ -72,6 +83,42 @@ pub struct NodeStateEntry {
     #[serde(default)]
     pub dbid_high_water_mark: u64,
     // TODO(devrandom): add routing control fields, once they stabilize
+}
+
+/// A serializable mirror of the core `RoutedPayment` (Q4, Ops #183): the
+/// core type has no serde derives, and the persist crate may not add them
+/// to core types.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RoutedPaymentEntry {
+    pub incoming: Vec<(ChannelId, u64)>,
+    pub outgoing: Vec<(ChannelId, u64)>,
+    pub incoming_cltv_min: Option<u32>,
+    pub outgoing_cltv_max: Option<u32>,
+    pub preimage: Option<[u8; 32]>,
+}
+
+impl From<&CoreRoutedPayment> for RoutedPaymentEntry {
+    fn from(p: &CoreRoutedPayment) -> Self {
+        RoutedPaymentEntry {
+            incoming: p.incoming.iter().map(|(c, v)| (c.clone(), *v)).collect(),
+            outgoing: p.outgoing.iter().map(|(c, v)| (c.clone(), *v)).collect(),
+            incoming_cltv_min: p.incoming_cltv_min,
+            outgoing_cltv_max: p.outgoing_cltv_max,
+            preimage: p.preimage.map(|p| p.0),
+        }
+    }
+}
+
+impl From<&RoutedPaymentEntry> for CoreRoutedPayment {
+    fn from(e: &RoutedPaymentEntry) -> Self {
+        let mut p = CoreRoutedPayment::new();
+        p.incoming = e.incoming.iter().cloned().collect();
+        p.outgoing = e.outgoing.iter().cloned().collect();
+        p.incoming_cltv_min = e.incoming_cltv_min;
+        p.outgoing_cltv_max = e.outgoing_cltv_max;
+        p.preimage = e.preimage.map(PaymentPreimage);
+        p
+    }
 }
 
 fn default_fee_velocity_control() -> VelocityControl {
@@ -84,6 +131,8 @@ impl From<&NodeState> for NodeStateEntry {
         let invoices = state.invoices.iter().map(|(a, b)| (a.0.to_vec(), b.clone())).collect();
         let issued_invoices =
             state.issued_invoices.iter().map(|(a, b)| (a.0.to_vec(), b.clone())).collect();
+        let payments =
+            state.payments.iter().map(|(a, b)| (a.0.to_vec(), b.into())).collect();
         let velocity_control = state.velocity_control.clone().into();
         let fee_velocity_control = state.fee_velocity_control.clone().into();
         // extract preimages from payments
@@ -92,6 +141,8 @@ impl From<&NodeState> for NodeStateEntry {
         NodeStateEntry {
             invoices,
             issued_invoices,
+            payments,
+            excess_amount: state.excess_amount,
             velocity_control,
             fee_velocity_control,
             preimages,

@@ -10,6 +10,7 @@ This file references and imports information from existing documentation. Always
 - **[README.md](./README.md)** - Development setup, build commands, testing, workspace structure, feature flags
 - **[CONTRIBUTING.md](./CONTRIBUTING.md)** - Contribution guidelines, commit conventions, development workflow, scripts
 - **[docs/README.md](./docs/README.md)** - Documentation hub with links to all guides
+- **[docs/testing-notes.md](./docs/testing-notes.md)** - Running the test suites so a hang is reported; lock-guard, RED-first rail and policy-constant pitfalls (fork-local)
 
 ### Architecture & Design
 - **[docs/overview/intro.md](./docs/overview/intro.md)** - Project overview, system architecture, validation flow

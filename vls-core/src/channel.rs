@@ -877,6 +877,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
 
         // Only advance the state if nothing goes wrong. The
@@ -905,6 +906,9 @@ impl Channel {
         );
 
         trace_enforcement_state!(self);
+        // The payment ledger moved with this signature: record it before
+        // the reply leaves (Q4, Ops #183 — F-Q4-1).
+        node.persist_state(&*state)?;
         self.persist()?;
         Ok((sig, htlc_sigs))
     }
@@ -1312,6 +1316,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
 
         if commitment_number == self.enforcement_state.next_holder_commit_num
@@ -1413,12 +1418,18 @@ impl Channel {
         // again before changing any state or releasing the revocation secret.
         // (Upstream 66d5c56f; kept with the era-aware claimable valuation
         // that the splice window requires.)
+        //
+        // `commit_info` is the commitment being activated (upstream !948 for
+        // #590: the commitment that introduces a bad CLTV delta is the one
+        // rejected). !948 predates 66d5c56f, so this call site is a fork
+        // adaptation of it - the same one the MR needs when it is rebased.
         state.validate_payments(
             &self.id0,
             &incoming_payment_summary,
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(info2),
         )?;
 
         // checked above
@@ -1442,6 +1453,10 @@ impl Channel {
         );
 
         trace_enforcement_state!(self);
+        // The revocation secret leaves with this reply and the payment
+        // ledger moved with it: record the state before the reply leaves
+        // (Q4, Ops #183 — F-Q4-1).
+        node.persist_state(&*state)?;
         self.persist()?;
         Ok((next_holder_commitment_point, maybe_old_secret))
     }
@@ -2608,7 +2623,14 @@ impl Channel {
             .holder_commitment_funding
             .is_some_and(|f| f == self.setup.funding_outpoint)
             && self.enforcement_state.current_holder_commit_info.is_some();
-        if was_splice && !current_is_validated_new_era {
+        // The same question for the COUNTERPARTY slot: the new era's commitment
+        // we validated and signed (recorded at sign time, tagged with the
+        // current funding) is the real state. A baseline is only for a slot
+        // that is otherwise empty.
+        let cp_is_validated_new_era = self.enforcement_state.counterparty_commitment_funding
+            == Some(self.setup.funding_outpoint)
+            && self.enforcement_state.current_counterparty_commit_info.is_some();
+        if was_splice && !(current_is_validated_new_era && cp_is_validated_new_era) {
             // Fix #14 (the crash27 xpay decode), revised (p8 session):
             // the surviving channel-scoped infos at the lockin are
             // old-funding-scale (the multi-view exchange's last write)
@@ -2641,10 +2663,17 @@ impl Channel {
                 let ih = self.enforcement_state.initial_holder_value;
                 (ih, self.setup.channel_value_sat.saturating_sub(ih))
             };
-            self.enforcement_state.current_holder_commit_info =
-                Some(CommitmentInfo2::new(false, to_cp, to_holder, vec![], vec![], 0));
-            self.enforcement_state.current_counterparty_commit_info =
-                Some(CommitmentInfo2::new(true, to_holder, to_cp, vec![], vec![], 0));
+            // Each slot keeps a real new-era commitment; only an untagged or
+            // previous-era one is replaced (F-5: clobbering a validated holder
+            // commitment made the unilateral close sign a different tx).
+            if !current_is_validated_new_era {
+                self.enforcement_state.current_holder_commit_info =
+                    Some(CommitmentInfo2::new(false, to_cp, to_holder, vec![], vec![], 0));
+            }
+            if !cp_is_validated_new_era {
+                self.enforcement_state.current_counterparty_commit_info =
+                    Some(CommitmentInfo2::new(true, to_holder, to_cp, vec![], vec![], 0));
+            }
         }
         self.persist()?;
         Ok(())
@@ -3425,6 +3454,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
 
         // Only advance the state if nothing goes wrong. The
@@ -3455,6 +3485,9 @@ impl Channel {
         );
 
         trace_enforcement_state!(self);
+        // The payment ledger moved with this signature: record it before
+        // the reply leaves (Q4, Ops #183 — F-Q4-1).
+        node.persist_state(&*state)?;
         self.persist()?;
 
         Ok(sig)
@@ -3731,6 +3764,7 @@ impl Channel {
             &outgoing_payment_summary,
             &delta,
             validator.clone(),
+            Some(&info2),
         )?;
         info!("#hang-probe: payments validated");
 
